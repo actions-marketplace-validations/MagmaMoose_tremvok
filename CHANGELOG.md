@@ -9,6 +9,41 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Runs that split one estate keep their own plan comment.** The sticky pull-request comment is
+  keyed by `terragrunt-check-name`, so one run per environment over the same estate, each with
+  its own check name, no longer overwrite each other's comment. The default check name keeps the
+  key it always had.
+  A run on a custom name moves to a new comment key, so a pull request open across the upgrade
+  carries the old `terragrunt` comment beside the new one.
+
+- **A change can pin what its plan does.** `terragrunt-plan-pin: plan.pin` names a file in each
+  stack's directory whose first line is the plan summary the change is meant to produce, such as
+  `Plan: 0 to add, 0 to change, 1 to destroy.` or `No changes.`. For a stack the change reached
+  directly, the plan comment and the step summary say whether the saved plan matches. A plan that
+  differs fails the run and applies nothing, and a plan that matches is past
+  `terragrunt-hold-destroys` and applies only the plan it was checked against. A module, a shared
+  file or a scheduled run holds no stack to its pin, and `terragrunt-apply: force` goes past one.
+  Off by default.
+
+- **A merge can apply in a repository with nobody to approve it.** `terragrunt-apply-on-merge:
+  without-approval` makes a merge from a pull request the authorisation, for a repository with one
+  maintainer, where an independent approval cannot exist. Three inputs limit what such a merge can
+  do. `terragrunt-scope: direct` runs only the stacks a change sits inside, so a module or a shared
+  `root.hcl` reaches none and the run warns. `terragrunt-hold-destroys` stops the run before
+  anything is applied when a saved plan destroys, replaces or forgets something, and refuses any
+  plan an apply has to make itself. `terragrunt-stacks` names the stacks to run, which with
+  `terragrunt-apply: force` is the way past both. All are off by default.
+
+- **`terragrunt-exclude` takes a directory.** An entry holding a `/`, such as `terraform/aws`,
+  excludes everything under it, however many stacks it holds, and a change there plans nothing. A
+  by-name entry could only say this of a stack, so a change under a whole excluded tree widened to
+  every stack above it.
+
+- **Redaction covers more.** Every PEM private key, whatever its kind, an OCI API key's OCID, and a
+  credential-named value after a `:`, quoted or not. Every caller gets this, and it only hides more.
+
+- **An unknown `terragrunt-scope` fails the run.** It used to run as `changed`.
+
 - **Preview claims on `gitops-pr`**: `gitops-preview-labels` keeps each preview label to one
   open pull request, for a controller that deploys the pull request carrying a label (Flux
   Operator's `GitHubPullRequest` input provider with `filter.labels` and `filter.limit: 1`,
@@ -318,6 +353,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     has no deployment slots, so there is no destination that does not take production traffic.
 
 ### Fixed
+
+- **A shared file whose stacks are all applied by hand plans nothing.** A `root.hcl` whose subtree
+  held only stacks named in `terragrunt-exclude`, or under a directory excluded by path, found no
+  pipeline stack beneath it, walked on to `terragrunt-root` and planned every stack in the estate,
+  none of which includes it. The widening now stops at the first directory that holds any stack,
+  hand-applied ones included, and the run warns that it planned nothing for that file.
 
 - **A change inside an excluded stack no longer plans the stacks beside it.** A stack named in
   `terragrunt-exclude` is applied by hand, but an edit inside it walked past it, found no

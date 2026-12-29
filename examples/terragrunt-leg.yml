@@ -1,0 +1,70 @@
+# One per-environment leg, dispatched by terragrunt-legs.yml and never run on its own. Each leg
+# runs in its own GitHub environment, with that environment's state key, provider token and OIDC
+# identity, on that environment's runner group. Nothing here decides whether to apply: the leg
+# reads the run that dispatched it from the API (terragrunt-authorised-by-run) and re-derives the
+# authorisation from it, so its inputs are not trusted for anything but naming things.
+name: Terragrunt leg
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'The leg: dev, stg or prd. Picks the GitHub environment and the stacks.'
+        type: choice
+        options: [dev, stg, prd]
+      apply:
+        description: 'never (plan only), auto (apply if the dispatching run authorises it) or force.'
+        type: choice
+        options: [never, auto, force]
+        default: never
+      pull_request:
+        description: 'The pull request a review run is about. Empty on a push.'
+        type: string
+        default: ''
+      authorised_by_run:
+        description: 'The run id of the dispatching run. Read from the API, never trusted.'
+        type: string
+        default: ''
+
+# One leg per environment at a time; an apply must never be cancelled mid-run.
+concurrency:
+  group: terragrunt-leg-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # Read the dispatching run and the reviews it stands for.
+  actions: read
+  pull-requests: write
+  checks: write
+  id-token: write
+
+run-name: Terragrunt ${{ inputs.environment }} (${{ inputs.apply }}) for run ${{ inputs.authorised_by_run }}
+
+jobs:
+  leg:
+    runs-on: ${{ vars[format('RUNNER_GROUP_{0}', inputs.environment)] || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.pull_request && format('refs/pull/{0}/merge', inputs.pull_request) || '' }}
+
+      - uses: MagmaMoose/tremvok@v2  # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          target: terragrunt
+          checkout: false
+          terragrunt-root: terraform/${{ inputs.environment }}
+          terragrunt-pull-request: ${{ inputs.pull_request }}
+          terragrunt-apply: ${{ inputs.apply }}
+          terragrunt-apply-on-merge: 'true'
+          terragrunt-apply-operators: ${{ vars.TERRAGRUNT_OPERATORS }}
+          # The parent run, and the only workflow allowed to be it. The leg applies only if that
+          # run is in progress, from main's copy of terragrunt-legs.yml, and is an approving
+          # review of this pull request at this commit, an approved merge of this commit, or a
+          # force started by an operator.
+          terragrunt-authorised-by-run: ${{ inputs.authorised_by_run }}
+          terragrunt-authorising-workflow: .github/workflows/terragrunt-legs.yml
+          # One check and one sticky comment per leg.
+          terragrunt-check-name: Terragrunt apply (${{ inputs.environment }})

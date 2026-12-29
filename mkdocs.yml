@@ -18,9 +18,30 @@ edit_uri: edit/main/docs/
 
 nav:
   - Home: index.md
-  - Setup: setup.md
-  - 'Azure: a Function or API Management?': azure-functions-or-api-management.md
-  - Agent readiness: agent-readiness.md
+  - Getting started:
+      - Quickstart: getting-started/quickstart.md
+  - Guides:
+      - Set Tremvok up: setup.md
+      - Publish to GitHub Pages: guides/github-pages.md
+      - Publish to Cloudflare Workers: guides/cloudflare-docs.md
+      - Declare what your tool does: guides/capability-registry.md
+      - Deploy a Cloudflare Worker: guides/cloudflare-workers.md
+      - Deploy to S3 or Lambda: guides/s3-cloudfront-and-lambda.md
+      - Deploy an Azure Function App: guides/azure-functions-zip.md
+      - Publish API Management policies: guides/azure-apim-policy.md
+      - 'Azure: a Function or API Management?': azure-functions-or-api-management.md
+      - Terragrunt from pull requests: guides/terragrunt.md
+      - Give Terragrunt its credentials: guides/terragrunt-credentials.md
+      - Apply Terragrunt on merge: guides/terragrunt-apply-on-merge.md
+      - Roll a change one node at a time: guides/terragrunt-rolling.md
+      - Plan a named pull request: guides/terragrunt-manual-runs.md
+      - Apply per-environment legs from one job: guides/terragrunt-dispatched-legs.md
+      - Run an Ansible playbook: guides/ansible.md
+      - Promote through GitOps overlays: guides/gitops-pr.md
+      - Share preview environments: guides/preview-claims.md
+      - Report a Kubernetes preview: guides/kubernetes-preview.md
+      - Record deployments: guides/deployment-api.md
+      - Agent readiness: agent-readiness.md
   - Reference:
       # action-reference.md is GENERATED from action.yml by scripts/gen_action_reference.py,
       # including which target each input belongs to, read out of the same descriptions the
@@ -28,7 +49,22 @@ nav:
       - Action: action-reference.md
       - Configuration: configuration.md
       - API: api.md
-  - Troubleshooting: troubleshooting.md
+      - Glossary: glossary.md
+  - Troubleshooting:
+      - Troubleshooting: troubleshooting.md
+      - Docs, static-site and Worker targets: troubleshooting/docs-and-sites.md
+      - Terragrunt: troubleshooting/terragrunt.md
+      - Ansible: troubleshooting/ansible.md
+      - GitOps: troubleshooting/gitops-pr.md
+  - Integrations:
+      - Overview: integrations/index.md
+      - Diatreme: integrations/diatreme.md
+      - Nievah: integrations/nievah.md
+      - Chargate: integrations/chargate.md
+      - Brimyr: integrations/brimyr.md
+      - Caldrith: integrations/caldrith.md
+      - Ponvara: integrations/ponvara.md
+      - Draventis: integrations/draventis.md
   - Architecture: architecture.md
   - Migrating to v2: migration.md
   - Roadmap: roadmap.md

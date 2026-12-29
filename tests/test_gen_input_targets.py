@@ -37,6 +37,7 @@ ALL_TARGETS = [
     "azure-functions-zip",
     "azure-apim-policy",
     "gitops-pr",
+    "kubernetes-preview",
 ]
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ACTION = yaml.safe_load((ROOT / "action.yml").read_text(encoding="utf-8"))

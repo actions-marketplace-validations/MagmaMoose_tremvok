@@ -1,0 +1,180 @@
+{
+  "schema": 1,
+  "repo": "tremvok",
+  "private": false,
+  "file_issues_at": "MagmaMoose/tremvok",
+  "action": { "uses": "MagmaMoose/tremvok@v2", "kind": "composite-action" },
+  "capabilities": [
+    {
+      "id": "post-deploy-verification",
+      "summary": "After any deploy, request a URL until it answers the expected status (and optionally carries a header matching a regex), and fail the run if it never does.",
+      "inputs": ["verify-url", "verify-header", "verify-header-match", "verify-method", "verify-status", "verify-attempts", "verify-delay"],
+      "excludes": [
+        "checking a URL that is not part of a Tremvok deploy: it runs only as a step of one of the targets",
+        "verifying a per-pull-request preview URL automatically: verify-url is a fixed input, so a Workers preview's own URL is not requested",
+        "health checks beyond one HTTP request (no browser tests, no end-to-end suite)"
+      ],
+      "doc": "docs/getting-started/quickstart.md"
+    },
+    {
+      "id": "mkdocs-site-github-pages",
+      "summary": "Build an MkDocs site strictly, lint its markdown, add SEO and agent metadata, and stage it as a GitHub Pages artifact for your deploy-pages job.",
+      "ecosystems": ["mkdocs", "python"],
+      "inputs": ["target", "pages-toolchain", "pages-strict", "pages-markdownlint", "pages-lint", "pages-seo", "pages-agent-ready", "build-git-credentials"],
+      "excludes": [
+        "a docs site that is not MkDocs (Docusaurus, Sphinx, Hugo)",
+        "the publish itself: the caller's own job runs actions/deploy-pages, because a composite action cannot declare pages: write or the github-pages environment",
+        "a preview of a pull request: GitHub Pages has no preview destination, so a pull request only builds"
+      ],
+      "doc": "docs/guides/github-pages.md"
+    },
+    {
+      "id": "mkdocs-site-cloudflare",
+      "summary": "Build an MkDocs site strictly and publish it to Cloudflare Workers Static Assets at https://<host>/<repo>/, with an llms.txt corpus, an R2 search index for the docs MCP, and an optional check that a Cloudflare Access application covers a private site.",
+      "ecosystems": ["mkdocs", "python", "cloudflare"],
+      "inputs": ["target", "cloudflare-docs-host", "cloudflare-docs-path", "cloudflare-docs-require-access", "cloudflare-docs-index", "cloudflare-docs-index-bucket", "cloudflare-api-token", "cloudflare-account-id", "cloudflare-config"],
+      "excludes": [
+        "a docs site that is not MkDocs",
+        "Cloudflare Pages: the target publishes a Worker with static assets",
+        "creating the Cloudflare Access application or the router binding: both are set up by hand",
+        "a preview of a pull request: the site Workers have no route, so a pull request only builds and lints"
+      ],
+      "doc": "docs/guides/cloudflare-docs.md"
+    },
+    {
+      "id": "capability-registry-publish",
+      "summary": "Validate a repository's capability.json against the MCP capability schema on every run, and publish it to capability/<repo>.json for find_capability on a deploy.",
+      "inputs": ["cloudflare-docs-capability-file", "cloudflare-docs-index-bucket"],
+      "excludes": [
+        "repositories that do not publish docs with target cloudflare-docs",
+        "writing the declaration for you: the file is hand-written"
+      ],
+      "doc": "docs/guides/capability-registry.md"
+    },
+    {
+      "id": "cloudflare-worker-deploy",
+      "summary": "Publish a Cloudflare Worker and its static assets with a pinned Wrangler: a push deploys, a pull request uploads a version on a pr-<number> preview alias that takes no production traffic.",
+      "ecosystems": ["cloudflare", "javascript", "typescript"],
+      "inputs": ["target", "artifact-path", "cloudflare-api-token", "cloudflare-account-id", "cloudflare-config", "cloudflare-worker-name", "cloudflare-env", "cloudflare-main", "cloudflare-build-command", "cloudflare-vars", "cloudflare-verify-config", "cloudflare-wrangler-version"],
+      "excludes": [
+        "Cloudflare Pages projects",
+        "Worker secrets and provisioning KV, D1 or R2: bindings stay in wrangler.toml and only plain vars are passed",
+        "building the app: the build stays in your workflow"
+      ],
+      "doc": "docs/guides/cloudflare-workers.md"
+    },
+    {
+      "id": "s3-static-site-deploy",
+      "summary": "Sync a built static site to S3 with per-class cache headers, invalidate CloudFront, and put pull-request previews under their own key prefix, refusing to sync an empty directory.",
+      "ecosystems": ["aws", "static-site"],
+      "inputs": ["target", "artifact-path", "s3-bucket", "s3-key-prefix", "s3-delete-orphans", "cloudfront-distribution-id", "cloudfront-site-url", "aws-role-to-assume", "aws-region"],
+      "excludes": [
+        "building the site",
+        "creating the bucket, the distribution or the IAM role",
+        "previews served from a different hostname per pull request: the preview URL is cloudfront-site-url plus the preview prefix"
+      ],
+      "doc": "docs/guides/s3-cloudfront-and-lambda.md"
+    },
+    {
+      "id": "lambda-zip-deploy",
+      "summary": "Upload a Lambda zip under an immutable S3 key, publish a version, check the deployed CodeSha256, and move an alias to it on a deploy only.",
+      "ecosystems": ["aws", "lambda"],
+      "inputs": ["target", "artifact-path", "s3-bucket", "s3-key-prefix", "lambda-function-name", "lambda-function-alias", "lambda-version-label", "aws-role-to-assume", "aws-region"],
+      "excludes": [
+        "container-image Lambda functions",
+        "building the package",
+        "creating the function or its alias permissions"
+      ],
+      "doc": "docs/guides/s3-cloudfront-and-lambda.md"
+    },
+    {
+      "id": "azure-functions-deploy",
+      "summary": "Publish a zip package to an Azure Function App over OIDC, corroborate a failing az exit code against the platform, and poll until the app answers; previews go to a slot when one is set.",
+      "ecosystems": ["azure", "dotnet"],
+      "inputs": ["target", "artifact-path", "azure-client-id", "azure-tenant-id", "azure-subscription-id", "functions-app-name", "functions-resource-group", "functions-slot", "functions-ready-attempts", "functions-ready-delay"],
+      "excludes": [
+        "publish profiles",
+        "a pull-request preview on a Linux Consumption plan, which has no slots: the package is validated and nothing is published",
+        "creating the Function App"
+      ],
+      "doc": "docs/guides/azure-functions-zip.md"
+    },
+    {
+      "id": "azure-apim-policy-publish",
+      "summary": "Publish API Management policy documents (api.xml and <operation-id>.xml) to an existing API over OIDC, all or nothing, restoring the replaced scopes when any document is refused.",
+      "ecosystems": ["azure"],
+      "inputs": ["target", "artifact-path", "apim-service-name", "apim-resource-group", "apim-api-id", "apim-policy-format", "azure-client-id", "azure-tenant-id", "azure-subscription-id"],
+      "excludes": [
+        "creating the API Management instance, the API or its operations",
+        "API revisions: a pull request checks the documents and publishes nothing"
+      ],
+      "doc": "docs/guides/azure-apim-policy.md"
+    },
+    {
+      "id": "terragrunt-plan-apply",
+      "summary": "Plan every Terragrunt/OpenTofu stack a pull request touches, comment the plan, apply the saved plan on an independent approval or on merge, publish a requirable check run, and report drift on a schedule.",
+      "ecosystems": ["terraform", "opentofu", "terragrunt"],
+      "inputs": ["target", "terragrunt-root", "terragrunt-exclude", "terragrunt-scope", "terragrunt-apply", "terragrunt-apply-on-merge", "terragrunt-apply-operators", "terragrunt-hold-destroys", "terragrunt-plan-pin", "terragrunt-stack-env", "terragrunt-rolling", "terragrunt-check-name", "terragrunt-preflight-urls", "terragrunt-credential-preflight"],
+      "excludes": [
+        "plain Terraform or OpenTofu without Terragrunt",
+        "cost estimation or policy-as-code checks on the plan",
+        "running Atlantis-style comment commands: applies are authorised by a review or a merge, not by a comment"
+      ],
+      "doc": "docs/guides/terragrunt.md"
+    },
+    {
+      "id": "ansible-playbook-run",
+      "summary": "Run an Ansible playbook over SSH with secrets written to 0600 files (optionally read from HashiCorp Vault), check mode on a pull request, and a second check-mode run that proves the playbook converged.",
+      "ecosystems": ["ansible"],
+      "inputs": ["target", "ansible-playbook", "ansible-inventory", "ansible-check", "ansible-ssh-private-key", "ansible-ssh-known-hosts", "ansible-vault-password", "vault-addr", "vault-token", "ansible-verify-idempotence"],
+      "excludes": [
+        "reaching hosts the runner cannot reach: a private network needs a self-hosted runner inside it"
+      ],
+      "doc": "docs/guides/ansible.md"
+    },
+    {
+      "id": "gitops-promotion-pr",
+      "summary": "Deploy a released image through kustomize overlays by pull request, one environment at a time: a published release opens the first overlay's deploy PR, and merging it opens the next.",
+      "ecosystems": ["kubernetes", "kustomize", "flux", "argocd"],
+      "inputs": ["target", "gitops-overlays", "gitops-images", "gitops-tag", "gitops-base", "gitops-branch-prefix", "gitops-prereleases", "gitops-prereleases-until", "gitops-suite-images", "gitops-suite-overlay", "auth-token"],
+      "excludes": [
+        "applying anything to a cluster: the GitOps controller applies the merged overlay",
+        "Helm values or anything but the newTag lines of a kustomize images list",
+        "rolling back: revert the deploy PR's merge (promotion gated on a verified rollout is MagmaMoose/tremvok#90)"
+      ],
+      "doc": "docs/guides/gitops-pr.md"
+    },
+    {
+      "id": "preview-environment-claims",
+      "summary": "Make each preview label a claim, so only the first open pull request carrying it holds the environment a label-filtered Flux ResourceSetInputProvider deploys.",
+      "ecosystems": ["kubernetes", "flux"],
+      "inputs": ["target", "gitops-preview-labels", "gitops-preview-urls"],
+      "excludes": [
+        "deploying the preview: the controller does that",
+        "controllers that do not select pull requests by label"
+      ],
+      "doc": "docs/guides/preview-claims.md"
+    },
+    {
+      "id": "kubernetes-preview-status",
+      "summary": "Wait for a labelled pull request's Flux preview Kustomization to be Ready at the head commit, then report it as a GitHub deployment with its URL so an end-to-end suite can run on deployment_status.",
+      "ecosystems": ["kubernetes", "flux"],
+      "inputs": ["target", "k8s-preview-url", "k8s-preview-kustomization", "k8s-preview-label", "k8s-preview-timeout", "k8s-preview-interval", "auth-token"],
+      "excludes": [
+        "building or tearing down the preview: Flux Operator's ResourceSet does both",
+        "clusters without Flux, or a runner that cannot read Kustomizations in the preview namespace"
+      ],
+      "doc": "docs/guides/kubernetes-preview.md"
+    },
+    {
+      "id": "deploy-notifications",
+      "summary": "Report every deploy in a sticky pull-request comment, Slack and Teams, and optionally record it in a deployment-history API authenticated by the run's OIDC token; a failing sink never fails a deploy.",
+      "inputs": ["notify", "pr-comment", "slack-webhook", "teams-webhook", "api-url", "api-audience"],
+      "excludes": [
+        "notification channels other than a pull-request comment, Slack and Teams",
+        "re-deploying a previous version from the history: rollback mode resolves but no target re-publishes an earlier artifact"
+      ],
+      "doc": "docs/guides/deployment-api.md"
+    }
+  ]
+}

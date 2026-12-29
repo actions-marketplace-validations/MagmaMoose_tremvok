@@ -41,6 +41,7 @@ TARGET_SUMMARY = {
     "azure-functions-zip": "Publish a zip to an Azure Function App, then wait for it to answer",
     "azure-apim-policy": "Publish policy documents to an API Management API, all or nothing",
     "gitops-pr": "Open a deploy PR per kustomize overlay, the next when one merges",
+    "kubernetes-preview": "Wait for a per-PR Flux preview at the head SHA, then report its URL",
 }
 
 _missing = set(TARGETS) - set(TARGET_SUMMARY)
@@ -98,6 +99,10 @@ PERMISSIONS = {
     "gitops-pr": [
         ("contents: read", "deploys: an App token in auth-token opens the deploy PRs"),
         ("pull-requests: write", "preview claims with GITHUB_TOKEN: the labels and comments"),
+    ],
+    "kubernetes-preview": [
+        ("deployments: write", "the deployment and its statuses, by an App token in auth-token"),
+        ("pull-requests: write", "the sticky preview comment"),
     ],
 }
 

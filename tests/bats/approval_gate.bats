@@ -82,3 +82,34 @@ STUBEOF
   run bash "${SCRIPTS}/approval-gate.sh"
   [ "$status" -ne 0 ]
 }
+
+@test "APPROVED_COMMIT counts only an approval given for that commit" {
+  reviews '[{"user":{"login":"old"},"state":"APPROVED","commit_id":"aaa111","submitted_at":"2026-08-18T10:00:00Z"},{"user":{"login":"current"},"state":"APPROVED","commit_id":"bbb222","submitted_at":"2026-08-18T11:00:00Z"}]'
+  APPROVED_COMMIT=bbb222 run bash "${SCRIPTS}/approval-gate.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "current" ]
+}
+
+@test "without APPROVED_COMMIT the commit an approval was given for does not matter" {
+  reviews '[{"user":{"login":"old"},"state":"APPROVED","commit_id":"aaa111","submitted_at":"2026-08-18T10:00:00Z"}]'
+  run bash "${SCRIPTS}/approval-gate.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "old" ]
+}
+
+@test "APPROVED_COMMIT does not revive an earlier approval once the same reviewer's latest decision supersedes it" {
+  reviews '[{"user":{"login":"r"},"state":"APPROVED","commit_id":"bbb222","submitted_at":"2026-08-18T10:00:00Z"},{"user":{"login":"r"},"state":"CHANGES_REQUESTED","commit_id":"bbb222","submitted_at":"2026-08-18T11:00:00Z"}]'
+  APPROVED_COMMIT=bbb222 run bash "${SCRIPTS}/approval-gate.sh"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  reviews '[{"user":{"login":"r"},"state":"APPROVED","commit_id":"bbb222","submitted_at":"2026-08-18T10:00:00Z"},{"user":{"login":"r"},"state":"APPROVED","commit_id":"ccc333","submitted_at":"2026-08-18T11:00:00Z"}]'
+  APPROVED_COMMIT=bbb222 run bash "${SCRIPTS}/approval-gate.sh"
+  [ -z "$output" ]
+}
+
+@test "APPROVED_SINCE drops an approval given before it, with a minute of slack, and keeps one given after" {
+  reviews '[{"user":{"login":"early"},"state":"APPROVED","commit_id":"bbb222","submitted_at":"2026-08-18T09:00:00Z"},{"user":{"login":"near"},"state":"APPROVED","commit_id":"bbb222","submitted_at":"2026-08-18T09:59:30Z"},{"user":{"login":"late"},"state":"APPROVED","commit_id":"bbb222","submitted_at":"2026-08-18T10:05:00Z"}]'
+  APPROVED_COMMIT=bbb222 APPROVED_SINCE=2026-08-18T10:00:00Z run bash "${SCRIPTS}/approval-gate.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'late\nnear')" ]
+}

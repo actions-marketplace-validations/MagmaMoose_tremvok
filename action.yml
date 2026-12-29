@@ -43,6 +43,8 @@ inputs:
                              putting the previous ones back if any is refused.
         gitops-pr            Deploy a released image through kustomize overlays by pull
                              request: one per overlay, the next opened when one merges.
+        kubernetes-preview   Report a per-pull-request preview a Flux cluster builds: wait
+                             for it at the head SHA, then a GitHub deployment with its URL.
     required: true
 
   mode:
@@ -265,7 +267,7 @@ inputs:
 
       The username is written out rather than assumed, because the forges disagree about it:
       `x-access-token` for a GitHub App token, `oauth2` for a GitLab one. The split is at the
-      FIRST `:`, which is the safe way round — the username is the half that cannot contain one,
+      FIRST `:`, which is the safe way round: the username is the half that cannot contain one,
       so a token that does survives intact.
 
       Every token is masked on receipt and never echoed. A malformed line is refused by index
@@ -337,17 +339,38 @@ inputs:
       applied by hand, one that rewrites a firewall wholesale, say, by its directory name, and
       the pipeline will not touch it: a change inside it plans nothing, not even the stacks
       beside it.
+
+      An entry holding a `/` names a directory outright, such as `terraform/aws` or
+      `network/prod`. Everything under it is applied by hand, however many stacks it holds, and
+      a change there plans nothing either.
     required: false
     default: 'modules _modules'
 
   terragrunt-scope:
     description: |
       terragrunt: `auto` (changed stacks on a PR/push, all on a schedule or dispatch), `all`,
-      or `changed`. With `terragrunt-pull-request` set, `auto` means the stacks that pull
-      request touches even on a manual run; `all` stays legal and means plan the whole estate,
-      gate on that pull request's approval, comment on that pull request.
+      `changed`, or `direct`. Anything else fails the run. With `terragrunt-pull-request` set,
+      `auto` means the stacks that pull request touches even on a manual run; `all` stays legal
+      and means plan the whole estate, gate on that pull request's approval, comment on that
+      pull request.
+
+      `direct` is `changed` without the widening: only the stacks a changed path sits inside. A
+      module or a shared `root.hcl` reaches none of them, and the run warns instead, because
+      those are stacks nobody named. A `.md` file or a path outside `terragrunt-root` counts for
+      nothing. Use it on the push of a repository where a merge applies with no reviewer.
     required: false
     default: 'auto'
+
+  terragrunt-stacks:
+    description: |
+      terragrunt: stacks to run, as paths from the repository root, separated by spaces or
+      newlines. Wins over `terragrunt-scope`. It is how `terragrunt-apply: force` applies named
+      stacks by hand, and what `terragrunt-scope: direct` or `terragrunt-hold-destroys` stopped.
+      A path that is not a stack, or that `terragrunt-exclude` keeps out, fails the run before
+      anything is planned, and so does a value that is only whitespace. Empty (default) lets the
+      scope decide.
+    required: false
+    default: ''
 
   terragrunt-pull-request:
     description: |
@@ -388,6 +411,12 @@ inputs:
       Off, none of that happens: no commit-to-pull-request lookup, no approval read, plan
       only.
 
+      `without-approval` is for a repository with nobody to give that approval. A merge from a
+      pull request into the pushed branch applies on its own say-so, and a pull request's check
+      stops asking for an apply first. Nothing else applies: not a direct push, and not an
+      approval on an open pull request. The merge is then the only review, so set
+      `terragrunt-scope: direct` on the push and `terragrunt-hold-destroys` with it.
+
       Separate from `terragrunt-apply` on purpose. That input answers "who may authorise an
       apply?"; this one answers "should a merge commit apply at all?". Stacking the two
       questions into one enum makes both harder to read.
@@ -400,6 +429,69 @@ inputs:
       (`terragrunt-apply: force` on a manual run). Empty means nobody can, so the manual path
       fails closed. The normal path is an independent pull-request approval and needs nothing
       here.
+    required: false
+    default: ''
+
+  terragrunt-authorised-by-run:
+    description: |
+      terragrunt: on a `workflow_dispatch` run, the id of the run that dispatched this one
+      (`github.run_id` in the parent). The leg reads that run from the API and applies only when
+      it is a run of `terragrunt-authorising-workflow` in this repository, still in progress, on
+      the default branch's copy of that workflow, and either an approving review of
+      `terragrunt-pull-request` for the commit this run checked out and submitted no more than a
+      minute before that run started, a push of that commit to the
+      default branch whose merged pull request carries an independent approval (with
+      `terragrunt-apply-on-merge` on), or, under `terragrunt-apply: force`, started by a login in
+      `terragrunt-apply-operators`. Anything else, an unreadable run included, plans and reports
+      why. Needs `actions: read`, `contents: read` and `pull-requests: read`. Ignored on every
+      other event. Empty (default): a dispatch plans, and only an operator's `force` applies.
+    required: false
+    default: ''
+
+  terragrunt-authorising-workflow:
+    description: |
+      terragrunt: the workflow allowed to authorise this run through
+      `terragrunt-authorised-by-run`, as a path (`.github/workflows/terragrunt.yml`) or a file
+      name under `.github/workflows/`. Required with that input; a run of any other workflow
+      authorises nothing.
+    required: false
+    default: ''
+
+  terragrunt-hold-destroys:
+    description: |
+      terragrunt: `true` refuses to apply when any stack's saved plan destroys, replaces or
+      forgets something, or cannot be read back, and fails the run so that somebody sees it.
+      Nothing is applied, not even the stacks with nothing to destroy. If state moves after that
+      check, a stack that still has changes fails rather than applying a plan nobody read, and
+      the others carry on. `terragrunt-apply: force` goes past it, because that is somebody who
+      read the plan. It cannot be combined with `terragrunt-rolling`. `false` (the default)
+      applies what the plan says.
+    required: false
+    default: 'false'
+
+  terragrunt-plan-pin:
+    description: |
+      terragrunt: a file name, such as `plan.pin`, looked up in each stack's directory. It holds
+      the plan summary the change to that stack is meant to produce, so a reviewer can see in the
+      diff what a merge will do. Empty (default) turns it off.
+
+      The first line that is not blank and not a `#` comment is the summary as tofu prints it,
+      `Plan: 1 to import, 0 to add, 2 to change, 1 to destroy, 1 to forget.` or `No changes.`,
+      with the trailing period optional. It is compared by its counts, so `0 to import` may be
+      written out or left off. A plan that changes only outputs prints no summary, and its pin
+      is `Plan: 0 to add, 0 to change, 0 to destroy.`
+
+      A pin counts only for a stack the change reached directly: a file inside it changed, or
+      `terragrunt-stacks` named it. A stack planned because a module or a shared file changed
+      is not held to its pin, and no stack is on a scheduled run.
+
+      The plan comment and the step summary say, per pinned stack, whether the plan matches. A
+      plan that differs, or a plan or pin that cannot be read, fails the run, and a run that
+      could apply applies nothing. A stack whose plan matches is past
+      `terragrunt-hold-destroys`, because its pin declared what it destroys, and applies the
+      plan its pin was checked against or nothing. `terragrunt-apply: force` goes past a pin as
+      it goes past the hold, and the table still shows what differed. It cannot be combined with
+      `terragrunt-rolling`.
     required: false
     default: ''
 
@@ -454,7 +546,10 @@ inputs:
     default: '300'
 
   terragrunt-check-name:
-    description: 'terragrunt: name of the check run published against the head commit. Make it a required check to enforce apply-before-merge.'
+    description: |
+      terragrunt: name of the check run published against the head commit. Make it a required
+      check to enforce apply-before-merge. It also keys the pull-request comment, so runs that
+      split one estate, one per environment say, each keep their own check and comment.
     required: false
     default: 'Terragrunt apply'
 
@@ -568,7 +663,7 @@ inputs:
       exemption that keeps this from being a check people turn off.
 
       This proves a credential is present, never that it is valid or that it can reach the
-      subscription, project or account the stack names — the same distinction
+      subscription, project or account the stack names. It's the same distinction
       `terragrunt-preflight-urls` draws between reachable and authorised.
     required: false
     default: 'auto'
@@ -821,8 +916,8 @@ inputs:
   cloudflare-docs-host:
     description: |
       cloudflare-docs: hostname the docs router serves, e.g. `docs.magmamoose.com`. The site
-      Worker itself has no hostname — it is reachable only through the router's service
-      binding — so this is the address the Access check and the reported URL are about.
+      Worker itself has no hostname (it is reachable only through the router's service
+      binding), so this is the address the Access check and the reported URL are about.
       Required when `cloudflare-docs-require-access` is on.
     required: false
     default: ''
@@ -841,7 +936,7 @@ inputs:
       covers `<cloudflare-docs-host>/<cloudflare-docs-path>`. This is enforcement, not
       convention: "the site is behind Access" is otherwise a belief nothing checks, and the
       deploy is the one moment something can ask Cloudflare and refuse. Needs the
-      `Access: Apps` READ permission on `cloudflare-api-token` — the "Edit Cloudflare
+      `Access: Apps` READ permission on `cloudflare-api-token`. The "Edit Cloudflare
       Workers" template does not include it, and a 403 is treated as "could not tell", never
       as "nothing covers it".
     required: false
@@ -871,7 +966,7 @@ inputs:
     description: |
       cloudflare-docs: this repository's capability declaration, published to
       `capability/<repo>.json` in `cloudflare-docs-index-bucket`. Empty disables it; the
-      default names a file most repositories do not have, and absent is the normal case —
+      default names a file most repositories do not have, and absent is the normal case:
       most repositories are not house tools. Present, it is validated against
       https://mcp.magmamoose.com/schema/capability.schema.json on every run, including a
       pull request, and a declaration that does not satisfy it FAILS THE RUN: the MCP reads
@@ -914,7 +1009,7 @@ inputs:
       (default) publishes to the app itself.
 
       This is also what a preview has to use. A pull request must not publish onto the
-      routes production serves, and a slot is Azure's only destination that does not —
+      routes production serves, and a slot is Azure's only destination that does not,
       but a Linux Consumption plan HAS NO SLOTS. So on Consumption a preview is refused
       and says why, rather than quietly shipping a branch to production. On Premium or
       Dedicated, set this and previews go to the slot.
@@ -1095,6 +1190,36 @@ inputs:
     required: false
     default: ''
 
+  # ── target: kubernetes-preview ───────────────────────────────────────────
+  k8s-preview-label:
+    description: 'kubernetes-preview: the label that asks the cluster for a preview, the one its Flux Operator input provider filters on. A pull request without it has no preview and the run does nothing.'
+    required: false
+    default: 'nievah/preview'
+
+  k8s-preview-kustomization:
+    description: |
+      kubernetes-preview: the Flux Kustomization the cluster makes for a pull request's
+      preview, as `<namespace>/<name>`. `{repo}` stands for the repository's name (lower case)
+      and `{number}` for the pull request's. The run reads it with kubectl, so the runner
+      needs `get` on Kustomizations there. Default `previews/pv-{repo}-{number}`.
+    required: false
+    default: ''
+
+  k8s-preview-url:
+    description: 'kubernetes-preview: the preview''s URL, with the same `{repo}` and `{number}` placeholders, e.g. `https://pr-{number}.{repo}.preview.example.com`. It goes on the deployment status the end-to-end suite starts from. Required.'
+    required: false
+    default: ''
+
+  k8s-preview-timeout:
+    description: 'kubernetes-preview: seconds to wait for the Kustomization to be Ready at the head SHA before the run fails. At least 30.'
+    required: false
+    default: '900'
+
+  k8s-preview-interval:
+    description: 'kubernetes-preview: seconds between two reads of the Kustomization.'
+    required: false
+    default: '10'
+
   # ── Verification ─────────────────────────────────────────────────────────
   verify-url:
     description: 'Post-deploy: the URL that must answer. Empty skips verification. Catches the deploy that uploaded but did not bind, the one failure that otherwise looks green.'
@@ -1116,7 +1241,7 @@ inputs:
       Post-deploy: HTTP method used to request `verify-url`. `GET` by default.
 
       Set it where a GET cannot verify the endpoint at all. A webhook receiver binds POST and
-      nothing else, so a GET reaches no function and the platform answers 404 — which is also
+      nothing else, so a GET reaches no function and the platform answers 404, which is also
       what an empty package returns, leaving the check unable to tell a working deploy from a
       broken one. `verify-method: POST` with `verify-status: 401` asserts that the function is
       bound and that its signature check refuses an unsigned request, which is the thing worth
@@ -1174,7 +1299,7 @@ inputs:
     default: 'tremvok'
 
   auth-token:
-    description: 'Token used for the pull-request comment and the check run. Needs `pull-requests: write` and, for the terragrunt target, `checks: write`. For gitops-pr it also opens the deploy PRs, so it needs `contents: write`, and it must be an App token: a pull request opened with GITHUB_TOKEN starts no workflow, so its required checks never report. Preview claims (`gitops-preview-labels`) need only `pull-requests: write`, and GITHUB_TOKEN will do.'
+    description: 'Token used for the pull-request comment and the check run. Needs `pull-requests: write` and, for the terragrunt target, `checks: write`. For gitops-pr it also opens the deploy PRs, so it needs `contents: write`, and it must be an App token: a pull request opened with GITHUB_TOKEN starts no workflow, so its required checks never report. Preview claims (`gitops-preview-labels`) need only `pull-requests: write`, and GITHUB_TOKEN will do. kubernetes-preview writes deployments, so it needs `deployments: write`, and it must be an App token for the same reason: a deployment status written with GITHUB_TOKEN starts no workflow, so the end-to-end suite never runs.'
     required: false
     default: ${{ github.token }}
 
@@ -1200,8 +1325,8 @@ outputs:
     description: 'The resolved environment name.'
     value: ${{ steps.resolve.outputs.environment }}
   url:
-    description: 'URL of what was deployed, when the target produces one. For gitops-pr, the deploy PR this run opened or refreshed.'
-    value: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url }}
+    description: 'URL of what was deployed, when the target produces one. For gitops-pr, the deploy PR this run opened or refreshed. For kubernetes-preview, the preview once it is up.'
+    value: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url || steps.deploy-k8s-preview.outputs.url }}
   deployed:
     description: 'true when something was actually deployed (false for a skip).'
     value: ${{ steps.outcome.outputs.deployed }}
@@ -1224,8 +1349,8 @@ outputs:
     description: 'github-pages: the toolchain actually used, uv or pip.'
     value: ${{ steps.pages-detect.outputs.toolchain }}
   version-id:
-    description: 'lambda-zip, cloudflare-workers, azure-functions-zip, azure-apim-policy, gitops-pr: the published version. A Lambda version number, a Worker Version ID, the package sha256, the sha256 of the policy set — Azure exposes no per-deploy content hash of its own — or the image tag a deploy PR moves to.'
-    value: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id }}
+    description: 'lambda-zip, cloudflare-workers, azure-functions-zip, azure-apim-policy, gitops-pr, kubernetes-preview: the published version. A Lambda version number, a Worker Version ID, the package sha256, the sha256 of the policy set (Azure exposes no per-deploy content hash of its own), the image tag a deploy PR moves to, or the head SHA a preview runs.'
+    value: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id || steps.deploy-k8s-preview.outputs.version-id }}
   stacks:
     description: 'terragrunt: how many stacks this run discovered.'
     value: ${{ steps.deploy-terragrunt.outputs.stacks }}
@@ -1247,6 +1372,9 @@ outputs:
   gitops-preview-result:
     description: 'gitops-pr: with gitops-preview-labels, what a pull request run did with its claim: `claimed` (it holds the label), `refused` (another pull request holds it, so the label came off), `released` (it held the label and let it go) or `ignored` (the event changed no claim of its own). Empty on any other run.'
     value: ${{ steps.preview-claim.outputs.result }}
+  k8s-preview-result:
+    description: 'kubernetes-preview: what the run did: `ready` (the preview runs the head and its deployment says so), `torn-down` (closed or unlabelled: its deployments are marked inactive), `ignored` (no preview label, or an event that changes nothing) or `planned` (dry run).'
+    value: ${{ steps.deploy-k8s-preview.outputs.result }}
 
 runs:
   using: 'composite'
@@ -1264,9 +1392,10 @@ runs:
         TG_PULL_REQUEST: ${{ inputs.terragrunt-pull-request }}
       run: bash "${GITHUB_ACTION_PATH}/scripts/validate-inputs.sh"
 
-    # Not for gitops-pr, which reads and writes the repository through the API alone.
+    # Not for gitops-pr, which reads and writes the repository through the API alone, nor for
+    # kubernetes-preview, which reads the cluster and writes GitHub's deployments.
     - name: Checkout
-      if: inputs.checkout == 'true' && inputs.target != 'gitops-pr'
+      if: inputs.checkout == 'true' && inputs.target != 'gitops-pr' && inputs.target != 'kubernetes-preview'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         # Terragrunt maps changed files to stacks, and a push event's "before" commit is
@@ -1328,13 +1457,13 @@ runs:
 
     - name: Set up uv
       if: steps.pages-detect.outputs.toolchain == 'uv'
-      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         python-version: ${{ inputs.pages-python-version }}
 
     - name: Set up Python
       if: steps.pages-detect.outputs.toolchain == 'pip'
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.pages-python-version }}
         cache: pip
@@ -1381,7 +1510,7 @@ runs:
     # step is skipped there and costs nothing.
     - name: Set up Node for markdownlint
       if: (inputs.target == 'github-pages' || inputs.target == 'cloudflare-docs') && inputs.pages-markdownlint == 'true' && steps.pages-detect.outputs.has-node == 'false'
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '22'
 
@@ -1578,7 +1707,7 @@ runs:
     # `cloudflare-docs-host` reaches it over a service binding. See workers/docs-router/.
     - name: Set up Node for Wrangler
       if: steps.preflight.outputs.skip != 'true' && inputs.target == 'cloudflare-docs'
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ inputs.cloudflare-node-version }}
 
@@ -1792,9 +1921,15 @@ runs:
         ROOT_DIR: ${{ inputs.terragrunt-root }}
         EXCLUDE_SEGMENTS: ${{ inputs.terragrunt-exclude }}
         SCOPE: ${{ inputs.terragrunt-scope }}
+        NAMED_STACKS: ${{ inputs.terragrunt-stacks }}
         APPLY: ${{ inputs.terragrunt-apply }}
         APPLY_ON_MERGE: ${{ inputs.terragrunt-apply-on-merge }}
         APPLY_OPERATORS: ${{ inputs.terragrunt-apply-operators }}
+        AUTHORISED_BY_RUN: ${{ inputs.terragrunt-authorised-by-run }}
+        AUTHORISING_WORKFLOW: ${{ inputs.terragrunt-authorising-workflow }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        HOLD_DESTROYS: ${{ inputs.terragrunt-hold-destroys }}
+        PLAN_PIN: ${{ inputs.terragrunt-plan-pin }}
         STACK_ENV: ${{ inputs.terragrunt-stack-env }}
         ROLLING: ${{ inputs.terragrunt-rolling }}
         ROLLING_PAUSE: ${{ inputs.terragrunt-rolling-pause }}
@@ -1825,7 +1960,7 @@ runs:
     # ── target: ansible ──────────────────────────────────────────────────────
     - name: Set up Python for Ansible
       if: steps.preflight.outputs.skip != 'true' && inputs.target == 'ansible'
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.ansible-python-version }}
 
@@ -1867,7 +2002,7 @@ runs:
     # refuses to run, and a self-hosted runner may ship no Node at all.
     - name: Set up Node for Wrangler
       if: steps.preflight.outputs.skip != 'true' && inputs.target == 'cloudflare-workers'
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ inputs.cloudflare-node-version }}
 
@@ -1991,6 +2126,24 @@ runs:
         DRY_RUN: ${{ inputs.dry-run }}
       run: bash "${GITHUB_ACTION_PATH}/scripts/gitops-preview-claim.sh"
 
+    # The cluster builds the preview (a Flux Operator ResourceSet per pull request); this waits
+    # for it at the head SHA and tells GitHub, whose deployment status starts the e2e suite.
+    - name: Deploy, Kubernetes preview
+      id: deploy-k8s-preview
+      if: steps.preflight.outputs.skip != 'true' && inputs.target == 'kubernetes-preview'
+      shell: bash
+      env:
+        MODE: ${{ steps.resolve.outputs.mode }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        EVENT_PATH: ${{ github.event_path }}
+        AUTH_TOKEN: ${{ inputs.auth-token }}
+        LABEL: ${{ inputs.k8s-preview-label }}
+        KUSTOMIZATION: ${{ inputs.k8s-preview-kustomization }}
+        URL_TEMPLATE: ${{ inputs.k8s-preview-url }}
+        TIMEOUT: ${{ inputs.k8s-preview-timeout }}
+        INTERVAL: ${{ inputs.k8s-preview-interval }}
+      run: bash "${GITHUB_ACTION_PATH}/scripts/deploy-kubernetes-preview.sh"
+
     # ── Verify, then tell the humans ─────────────────────────────────────────
     - name: Verify it actually went live
       id: verify
@@ -2020,6 +2173,7 @@ runs:
         AZ_DEPLOYED: ${{ steps.deploy-azure-functions.outputs.deployed }}
         APIM_DEPLOYED: ${{ steps.deploy-azure-apim.outputs.deployed }}
         GITOPS_DEPLOYED: ${{ steps.deploy-gitops.outputs.deployed || steps.deploy-suite.outputs.deployed }}
+        K8S_PREVIEW_DEPLOYED: ${{ steps.deploy-k8s-preview.outputs.deployed }}
         ANSIBLE_DEPLOYED: ${{ steps.deploy-ansible.outputs.deployed }}
         JOB_STATUS: ${{ job.status }}
       run: bash "${GITHUB_ACTION_PATH}/scripts/collect-outcome.sh"
@@ -2029,15 +2183,15 @@ runs:
       # most need to be told, and a step without it is skipped the moment anything upstream
       # goes red. The terragrunt target keeps its own rolling comment, and so do gitops-pr's
       # preview claims, so both are excluded here rather than commented on twice.
-      if: always() && steps.preflight.outputs.skip != 'true' && github.event.pull_request.number && inputs.target != 'terragrunt' && inputs.gitops-preview-labels == '' && (inputs.pr-comment == 'true' || (inputs.pr-comment == 'auto' && steps.resolve.outputs.mode == 'preview'))
+      if: always() && steps.preflight.outputs.skip != 'true' && github.event.pull_request.number && inputs.target != 'terragrunt' && inputs.gitops-preview-labels == '' && steps.deploy-k8s-preview.outputs.result != 'ignored' && (inputs.pr-comment == 'true' || (inputs.pr-comment == 'auto' && steps.resolve.outputs.mode == 'preview'))
       shell: bash
       env:
         AUTH_TOKEN: ${{ inputs.auth-token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         COMMENT_KEY: ${{ inputs.target }}-${{ steps.resolve.outputs.environment }}
         STATUS: ${{ steps.outcome.outputs.status }}
-        URL: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url }}
-        VERSION: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id }}
+        URL: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url || steps.deploy-k8s-preview.outputs.url }}
+        VERSION: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id || steps.deploy-k8s-preview.outputs.version-id }}
         VERIFIED: ${{ steps.verify.outputs.verified }}
         MODE: ${{ steps.resolve.outputs.mode }}
         TARGET: ${{ inputs.target }}
@@ -2056,8 +2210,8 @@ runs:
         TARGET: ${{ inputs.target }}
         MODE: ${{ steps.resolve.outputs.mode }}
         ENVIRONMENT: ${{ steps.resolve.outputs.environment }}
-        URL: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url }}
-        VERSION: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id }}
+        URL: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url || steps.deploy-k8s-preview.outputs.url }}
+        VERSION: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id || steps.deploy-k8s-preview.outputs.version-id }}
         VERIFIED: ${{ steps.verify.outputs.verified }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: bash "${GITHUB_ACTION_PATH}/scripts/notify-webhook.sh"
@@ -2073,8 +2227,8 @@ runs:
         TARGET: ${{ inputs.target }}
         MODE: ${{ steps.resolve.outputs.mode }}
         ENVIRONMENT: ${{ steps.resolve.outputs.environment }}
-        URL: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url }}
-        VERSION: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id }}
+        URL: ${{ steps.deploy-s3.outputs.url || steps.deploy-cloudflare.outputs.url || steps.deploy-azure-functions.outputs.url || steps.deploy-azure-apim.outputs.url || steps.deploy-gitops.outputs.url || steps.deploy-suite.outputs.url || steps.deploy-k8s-preview.outputs.url }}
+        VERSION: ${{ steps.deploy-lambda.outputs.version-id || steps.deploy-cloudflare.outputs.version-id || steps.deploy-azure-functions.outputs.version-id || steps.deploy-azure-apim.outputs.version-id || steps.deploy-gitops.outputs.version-id || steps.deploy-k8s-preview.outputs.version-id }}
         VERIFIED: ${{ steps.verify.outputs.verified }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: bash "${GITHUB_ACTION_PATH}/scripts/record-deployment.sh"

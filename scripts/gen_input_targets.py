@@ -40,6 +40,7 @@ TARGETS = [
     "azure-functions-zip",
     "azure-apim-policy",
     "gitops-pr",
+    "kubernetes-preview",
 ]
 
 # The opening `<targets>:` marker. Bounded to one line so a description whose *body*

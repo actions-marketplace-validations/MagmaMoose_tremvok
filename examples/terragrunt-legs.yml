@@ -1,0 +1,121 @@
+# One job for an estate split into per-environment legs. It maps the changed stacks to legs,
+# dispatches every leg's plan in parallel and waits, then applies one leg at a time in promotion
+# order, stopping at the first that fails. A pull request lists this one job, not a dozen.
+#
+# The legs (terragrunt-leg.yml) hold the credentials; this job holds none. It also decides
+# nothing: each leg reads THIS run from the API and re-derives whether it may apply, so this
+# file has to be on the default branch, unedited, for a leg to accept it. Needs a GitHub token
+# that can dispatch workflows (`actions: write`).
+name: Terragrunt legs
+
+on:
+  pull_request:
+  pull_request_review:
+    types: [submitted]
+  push:
+    branches: [main]
+    paths: ['terraform/**']
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: 'Pull request to apply by hand with terragrunt-apply: force. Empty applies main.'
+        type: string
+        default: ''
+
+# The legs read this title to tie a manual apply to the pull request it was started for, so it
+# names the event and, for a dispatch, the pull request. Keep the closing "pull request N)".
+run-name: Terragrunt legs (${{ github.event_name }}${{ inputs.pull_request && format(', pull request {0}', inputs.pull_request) || '' }})
+
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: terragrunt-legs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  terragrunt:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Promotion order. A later leg never applies before an earlier one has.
+      LEGS: dev stg prd
+      PR: ${{ github.event.pull_request.number || inputs.pull_request }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BEFORE: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Map the changed stacks to legs
+        id: legs
+        run: |
+          set -euo pipefail
+          if [ -n "$PR" ]; then
+            changed="$(gh pr diff "$PR" --name-only)"
+          else
+            changed="$(git diff --name-only "${BEFORE:-HEAD~1}" "$SHA" 2>/dev/null || git ls-files terraform)"
+          fi
+          legs=""
+          for leg in $LEGS; do
+            if printf '%s\n' "$changed" | grep -q "^terraform/${leg}/"; then legs="${legs} ${leg}"; fi
+          done
+          echo "legs=${legs# }" >>"$GITHUB_OUTPUT"
+          echo "legs: ${legs:-none}"
+
+      - name: Plan every leg, apply one at a time
+        if: steps.legs.outputs.legs != ''
+        env:
+          LEGS_CHANGED: ${{ steps.legs.outputs.legs }}
+          # What the legs are asked to do. They check it against this run either way.
+          MODE: ${{ github.event_name == 'workflow_dispatch' && 'force' || (github.event_name == 'pull_request' && 'never' || 'auto') }}
+        run: |
+          set -euo pipefail
+          dispatch() { # leg apply
+            gh workflow run terragrunt-leg.yml --ref "${{ github.event.repository.default_branch }}" \
+              -f environment="$1" -f apply="$2" -f pull_request="$PR" -f authorised_by_run="$GITHUB_RUN_ID"
+          }
+          find_run() { # leg apply -> run id, matched on the leg's run-name
+            local title="Terragrunt $1 ($2) for run ${GITHUB_RUN_ID}" id="" i
+            for i in $(seq 1 30); do
+              id="$(gh run list --workflow terragrunt-leg.yml --event workflow_dispatch --limit 50 \
+                --json databaseId,displayTitle --jq "map(select(.displayTitle == \"${title}\")) | .[0].databaseId // empty")"
+              [ -n "$id" ] && break
+              sleep 5
+            done
+            [ -n "$id" ] || { echo "::error::no run found for the ${1} leg"; return 1; }
+            echo "$id"
+          }
+          applied() { # leg — the leg's own check says whether it applied (or had nothing to)
+            # The leg posts its check on the commit it checked out: the pull request head for a
+            # review run, the default branch tip otherwise. Newest check of that name wins.
+            gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs" \
+              -f check_name="Terragrunt apply ($1)" -X GET \
+              --jq "[.check_runs[] | select(.name == \"Terragrunt apply ($1)\")] | sort_by(.started_at) | last | .conclusion" \
+              | grep -qx success
+          }
+
+          # Plans in parallel. Each leg posts its own check and sticky comment.
+          ids=""
+          for leg in $LEGS_CHANGED; do dispatch "$leg" never; done
+          for leg in $LEGS_CHANGED; do ids="${ids} $(find_run "$leg" never)"; done
+          failed=0
+          for id in $ids; do gh run watch "$id" --exit-status >/dev/null || failed=1; done
+          [ "$failed" -eq 0 ] || { echo "::error::a leg failed to plan; nothing applied"; exit 1; }
+          [ "$MODE" != never ] || exit 0
+
+          # Applies in promotion order, one at a time, stopping at the first failure or the
+          # first leg that did not apply.
+          for leg in $LEGS_CHANGED; do
+            dispatch "$leg" "$MODE"
+            id="$(find_run "$leg" "$MODE")"
+            gh run watch "$id" --exit-status >/dev/null \
+              || { echo "::error::the ${leg} leg failed; later legs were not applied"; exit 1; }
+            applied "$leg" \
+              || { echo "::error::the ${leg} leg did not apply (see its check); later legs were not applied"; exit 1; }
+            echo "applied ${leg}"
+          done

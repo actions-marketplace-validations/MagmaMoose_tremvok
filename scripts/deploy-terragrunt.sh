@@ -18,7 +18,10 @@
 # What is deliberately NOT here: applying an unapproved change. An approval is the
 # authorisation, and a merge that never had one is *reported* rather than applied — an
 # unapproved merge is a branch-protection problem, and turning the default branch red does not
-# fix it while leaving the stacks unapplied and invisible would.
+# fix it while leaving the stacks unapplied and invisible would. The one exception is the
+# caller's to make: `terragrunt-apply-on-merge: without-approval`, for a repository with nobody to
+# give that approval. The merge is then the authorisation, so only a merge from a pull request
+# applies, and `terragrunt-scope: direct` and `terragrunt-hold-destroys` are what limit it.
 #
 # Nor is applying a commit whose approval was given to a different one. An approval authorises
 # the commit it was given for, so the run applies on the EVENT that grants it and never on the
@@ -32,8 +35,11 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${here}/lib/common.sh"
 
 ROOT_DIR="${ROOT_DIR:-terraform}"
-SCOPE="${SCOPE:-auto}"                 # auto | all | changed
+SCOPE="${SCOPE:-auto}"                 # auto | all | changed | direct
 CHANGED_FILES="${CHANGED_FILES:-}"     # a file listing changed paths
+# Stacks named outright, separated by spaces or newlines. Wins over SCOPE, and each must be one
+# `all` would find, so a manual run cannot reach a stack terragrunt-exclude keeps out.
+NAMED_STACKS="${NAMED_STACKS:-}"
 EVENT_NAME="${EVENT_NAME:-}"
 # The review's own state on a `pull_request_review` event, from the event payload. Empty on
 # every other event, and empty when the caller's action.yml predates this field.
@@ -47,9 +53,30 @@ APPLY="${APPLY:-auto}"                 # auto | never | force
 # changed stack is not a change anyone reviews in their own diff. Off, the whole merged-pull-
 # request path below is skipped: no lookup, no approval read, plan only.
 APPLY_ON_MERGE="${APPLY_ON_MERGE:-false}"
+# `without-approval` turns that path on and lets the merge authorise it. Normalised here so that
+# everything below reads one answer to "may a merge apply?" and one to "does it need a review?".
+MERGE_IS_APPROVAL=false
+if [[ "$APPLY_ON_MERGE" == "without-approval" ]]; then
+  APPLY_ON_MERGE=true
+  MERGE_IS_APPROVAL=true
+fi
+# Refuse to apply a plan that destroys or replaces anything, unless it is forced by hand.
+HOLD_DESTROYS="${HOLD_DESTROYS:-false}"
+# A file name looked up in each stack's directory, holding the summary line the change to that
+# stack was reviewed as producing. Empty turns it off. See "which stacks a plan pin speaks for".
+PLAN_PIN="${PLAN_PIN:-}"
 # Comma-separated GitHub logins allowed to force an apply by hand. Unset means nobody can:
 # the manual path fails closed. The normal path is an independent approval and needs none.
 APPLY_OPERATORS="${APPLY_OPERATORS:-}"
+# A leg dispatched by a parent job takes its authorisation from that parent's run, read from the
+# API and never from inputs: anyone who can dispatch a workflow can set its inputs, so a review
+# state or a login passed as one is forgeable. The run id names the run; the workflow names
+# which caller may authorise at all. Empty (the default) is today's behaviour: a dispatch plans,
+# and only an operator's `force` applies. See "a dispatched leg" below.
+AUTHORISED_BY_RUN="${AUTHORISED_BY_RUN:-}"
+AUTHORISING_WORKFLOW="${AUTHORISING_WORKFLOW:-}"
+# From the event payload; read from the API when absent.
+DEFAULT_BRANCH="${DEFAULT_BRANCH:-}"
 # Per-stack environment. One `<glob> KEY=VALUE` per line, first match wins, so a specific
 # pattern goes above the catch-all exactly as it would in a `case`. Exists because a state
 # backend credential is per-account, not per-run: an estate whose prd state lives in a
@@ -246,10 +273,82 @@ plain_text() { # [file]
     "$@"
 }
 
+# The first line of a pin that is neither blank nor a `#` comment, trimmed, or nothing when there
+# is none or the file cannot be read. Nothing matches no plan.
+read_pin() { # file
+  local line=""
+  [[ -f "$1" && -r "$1" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [[ -n "$line" && "$line" != \#* ]]; then
+      printf '%s' "$line"
+      return 0
+    fi
+  done <"$1"
+  return 0
+}
+
+# A summary line as its five counts, `import add change destroy forget`, so a pin may write out
+# `0 to import` or leave it off as tofu does. `No changes` is its own answer and never five zeros: a
+# plan that changes only outputs is not a plan that changes nothing. Fails on anything else.
+summary_counts() { # line
+  local line="${1%.}"
+  local re='^Plan: (([0-9]+) to import, )?([0-9]+) to add, ([0-9]+) to change, ([0-9]+) to destroy(, ([0-9]+) to forget)?$'
+  if [[ "$line" == "No changes" ]]; then
+    printf 'none\n'
+  elif [[ "$line" =~ $re ]]; then
+    printf '%s %s %s %s %s\n' "${BASH_REMATCH[2]:-0}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" \
+      "${BASH_REMATCH[5]}" "${BASH_REMATCH[7]:-0}"
+  else
+    return 1
+  fi
+}
+
+# A summary line as a code span in a table cell, or a note saying why there is none. A pin is a
+# file in the repository, so a backtick or a `|` in it must not end the span or the cell.
+pin_code() { # line [note]
+  if [[ -z "$1" || "$1" == "unknown" ]]; then
+    printf '_%s_' "${2:-}"
+  else
+    # shellcheck disable=SC2016  # Markdown backticks in printf format; not shell expressions
+    printf '`%s`' "$(printf '%s' "$1" | tr '`|' "'/")"
+  fi
+}
+
 validate_stack_env
 validate_rolling
 
+# The hold checks one saved plan, and a rolling apply makes a plan of its own for every unit.
+if [[ -n "$ROLLING" ]] && tremvok::is_true "$HOLD_DESTROYS"; then
+  tremvok::fail "terragrunt-hold-destroys cannot check the plans terragrunt-rolling makes for each unit. Set one or the other."
+fi
+
+# `force` is the way past the hold, because that is somebody who read the plan.
+holds_destroys=false
+if [[ "$APPLY" != "force" ]] && tremvok::is_true "$HOLD_DESTROYS"; then
+  holds_destroys=true
+fi
+
+# A file name and nothing more, so a pin is only ever read from inside the stack it pins.
+if [[ -n "$PLAN_PIN" ]]; then
+  case "$PLAN_PIN" in
+    */* | . | .. | *[[:space:]]*)
+      tremvok::fail "terragrunt-plan-pin must be a file name, not a path (got '${PLAN_PIN}')" ;;
+  esac
+  # The same reason as the hold: a pin is checked against one saved plan.
+  if [[ -n "$ROLLING" ]]; then
+    tremvok::fail "terragrunt-plan-pin cannot check the plans terragrunt-rolling makes for each unit. Set one or the other."
+  fi
+fi
+
 # ── which stacks ─────────────────────────────────────────────────────────────────────────
+# Refused rather than run as `changed`: `Direct` would widen what a merge reaches, silently.
+case "$SCOPE" in
+  auto|all|changed|direct) ;;
+  *) tremvok::fail "terragrunt-scope must be auto, all, changed or direct (got '${SCOPE}')" ;;
+esac
 scope="$SCOPE"
 if [[ "$scope" == "auto" ]]; then
   if [[ -n "$PR_NUMBER" ]]; then
@@ -270,12 +369,28 @@ fi
 # loop also drops blank lines, which mapfile would have kept as empty array elements.
 stacks=()
 discover_output=""
-if [[ "$scope" == "all" ]]; then
+if [[ -n "${NAMED_STACKS//[[:space:]]/}" ]]; then
+  scope="named"
+  every_stack="$(ROOT_DIR="$ROOT_DIR" "${here}/terragrunt-discover.sh" all)"
+  # `read -a`, not an unquoted expansion: this came from a workflow input, and it would glob.
+  read -r -a named_stacks <<<"$(printf '%s' "$NAMED_STACKS" | tr '\n' ' ')"
+  for stack in "${named_stacks[@]}"; do
+    grep -Fxq -- "$stack" <<<"$every_stack" \
+      || tremvok::fail "terragrunt-stacks names '${stack}', which is not a stack this pipeline runs under ${ROOT_DIR}."
+  done
+  discover_output="$(printf '%s\n' "${named_stacks[@]}" | sort -u)"
+elif [[ -n "$NAMED_STACKS" ]]; then
+  # A stray space in a dispatch form must not read as no input: beside `terragrunt-apply: force`
+  # that is every stack, destroys included.
+  tremvok::fail "terragrunt-stacks holds only whitespace, so it names nothing. Leave it empty or name a stack."
+elif [[ "$scope" == "all" ]]; then
   discover_output="$(ROOT_DIR="$ROOT_DIR" "${here}/terragrunt-discover.sh" all)"
 else
   [[ -n "$CHANGED_FILES" && -f "$CHANGED_FILES" ]] \
-    || tremvok::fail "scope=changed needs changed-files to point at a file listing the changed paths"
-  discover_output="$(ROOT_DIR="$ROOT_DIR" "${here}/terragrunt-discover.sh" changed "$CHANGED_FILES")"
+    || tremvok::fail "scope=${scope} needs changed-files to point at a file listing the changed paths"
+  discover_mode=changed
+  if [[ "$scope" == "direct" ]]; then discover_mode=direct; fi
+  discover_output="$(ROOT_DIR="$ROOT_DIR" "${here}/terragrunt-discover.sh" "$discover_mode" "$CHANGED_FILES")"
 fi
 while IFS= read -r stack; do
   [[ -n "$stack" ]] && stacks+=("$stack")
@@ -298,6 +413,29 @@ if (( ${#stacks[@]} == 0 )); then
   tremvok::set_output applied false
   tremvok::set_output deployed true
   exit 0
+fi
+
+# ── which stacks a plan pin speaks for ───────────────────────────────────────────────────
+# A pin is what a change says its own stack will do, so it counts only where the change reached
+# the stack directly: a file inside it changed, or terragrunt-stacks named it. A stack planned
+# because a module or a root.hcl changed is not that change's to vouch for, and a scheduled run
+# changed nothing. A stack without the file has no pin.
+pinned_stacks=""
+if [[ -n "$PLAN_PIN" && "$EVENT_NAME" != "schedule" ]]; then
+  direct_stacks=""
+  if [[ "$scope" == "named" ]]; then
+    direct_stacks="$discover_output"
+  elif [[ -n "$CHANGED_FILES" && -s "$CHANGED_FILES" ]]; then
+    # stderr dropped: `direct` warns about each shared path it leaves out, and this run plans
+    # those through the widening, as it should.
+    direct_stacks="$(ROOT_DIR="$ROOT_DIR" "${here}/terragrunt-discover.sh" direct "$CHANGED_FILES" 2>/dev/null)" \
+      || tremvok::fail "could not work out which stacks the change reached directly, so no plan pin could be checked."
+  fi
+  for stack in "${stacks[@]}"; do
+    if [[ -e "${stack}/${PLAN_PIN}" ]] && grep -Fxq -- "$stack" <<<"$direct_stacks"; then
+      pinned_stacks+="${stack}"$'\n'
+    fi
+  done
 fi
 
 # ── does this runner hold the credentials the stacks' providers need ─────────────────────
@@ -419,6 +557,11 @@ fi
 # ── plan every stack, continuing past failures ───────────────────────────────────────────
 plan_failures=0
 plan_changes=0
+# The stacks whose saved plan destroys, replaces or forgets something, under the hold.
+destroying=()
+# One table row per pinned stack, and the stacks whose plan differs from their pin.
+pin_rows=""
+pin_mismatches=()
 rows=""
 details=""
 # The stacks that get a plan excerpt in the comment, filled by the loop and rendered once the
@@ -430,6 +573,8 @@ detail_files=()
 for stack in "${stacks[@]}"; do
   out="${WORK_DIR}/plan/$(sanitize "$stack")"
   mkdir -p "$out"
+  pinned=false
+  if grep -Fxq -- "$stack" <<<"$pinned_stacks"; then pinned=true; fi
   printf '::group::plan %s\n' "$stack"
   if tremvok::is_true "$DRY_RUN"; then
     printf 'no-changes\n' >"${out}/status"
@@ -443,6 +588,7 @@ for stack in "${stacks[@]}"; do
       [[ -n "$assignment" ]] && stack_env+=( "$assignment" )
     done < <(stack_env_for "$stack")
     env ${stack_env[@]+"${stack_env[@]}"} TG_STATE_LOCK="$plan_state_lock" \
+      TG_HOLD_DESTROYS="$holds_destroys" TG_PLAN_SUMMARY="$pinned" \
       "${here}/terragrunt-run.sh" plan "$stack" "$out"
     code=$?
     set -e
@@ -466,10 +612,44 @@ for stack in "${stacks[@]}"; do
     changes) badge='📝 changes' ;;
     *) badge='❌ failed' ;;
   esac
-  summary_line="$(plain_text "${out}/plan.txt" 2>/dev/null | grep -aoE 'Plan: [0-9]+ to add, [0-9]+ to change, [0-9]+ to destroy' | tail -1 || true)"
+  summary_line="$(plain_text "${out}/plan.txt" 2>/dev/null | grep -aoE 'Plan: ([0-9]+ to import, )?[0-9]+ to add, [0-9]+ to change, [0-9]+ to destroy(, [0-9]+ to forget)?' | tail -1 || true)"
   [[ -z "$summary_line" ]] && summary_line=$([[ "$status" == "no-changes" ]] && printf 'No changes' || printf 'see details')
   short="${stack#"${ROOT_DIR}"/}"
   rows+="| \`${short}\` | ${badge} | ${summary_line} |"$'\n'
+
+  # Compared by counts from the saved plan, never by the line in the log, for the reason the hold
+  # reads it back. A plan or a pin that cannot be read is a mismatch.
+  pin_matched=false
+  if [[ "$pinned" == true ]]; then
+    pin_line="$(read_pin "${stack}/${PLAN_PIN}")"
+    plan_line=""
+    plan_note="could not be read"
+    case "$status" in
+      no-changes) plan_line="No changes" ;;
+      changes) plan_line="$(cat "${out}/summary" 2>/dev/null || true)" ;;
+      *) plan_note="failed to plan" ;;
+    esac
+    plan_counts="$(summary_counts "$plan_line" || true)"
+    pin_counts="$(summary_counts "$pin_line" || true)"
+    if [[ -n "$plan_counts" && "$plan_counts" == "$pin_counts" ]]; then
+      pin_matched=true
+      pin_rows+="| \`${short}\` | ✅ matches | $(pin_code "$plan_line") |"$'\n'
+    else
+      pin_mismatches+=("$short")
+      pin_rows+="| \`${short}\` | ❌ differs | plan $(pin_code "$plan_line" "$plan_note")<br>pin $(pin_code "$pin_line" "no summary in ${PLAN_PIN}") |"$'\n'
+    fi
+  fi
+
+  # Anything but a plain 0 holds, a missing file included: the hold fails closed. A plan that
+  # matches its pin is past it, because the pin declared what it destroys.
+  if [[ "$holds_destroys" == true && "$status" == "changes" && "$pin_matched" == false ]]; then
+    destroys="$(cat "${out}/destroys" 2>/dev/null || true)"
+    case "$destroys" in
+      0) ;;
+      [1-9]*) destroying+=("$short") ;;
+      *) destroying+=("${short} (its plan could not be read)") ;;
+    esac
+  fi
 
   # A stack with no changes is fully described by its table row; an excerpt would only spend the
   # comment's size budget on "No changes." for every stack a module change reaches.
@@ -508,7 +688,7 @@ build_details() { # excerpt-bytes
 # Below a useful size, excerpts are dropped for a pointer to the run rather than shrunk to noise.
 excerpt_budget=0
 if (( ${#detail_stacks[@]} > 0 )); then
-  excerpt_budget=$(( (COMMENT_BUDGET - ${#rows} - 3000) / ${#detail_stacks[@]} - 200 ))
+  excerpt_budget=$(( (COMMENT_BUDGET - ${#rows} - ${#pin_rows} - 3000) / ${#detail_stacks[@]} - 200 ))
   if (( excerpt_budget > MAX_COMMENT_EXCERPT )); then excerpt_budget=$MAX_COMMENT_EXCERPT; fi
   if (( excerpt_budget >= 400 )); then
     details="$(build_details "$excerpt_budget")"
@@ -517,11 +697,223 @@ if (( ${#detail_stacks[@]} > 0 )); then
   fi
 fi
 
+pin_section=""
+if [[ -n "$pin_rows" ]]; then
+  pin_section="$(printf '### Plan pins\n\n| Stack | Pin | Plan |\n|:--|:--|:--|\n%s' "$pin_rows")"
+  if [[ "$APPLY" == "force" ]] && (( ${#pin_mismatches[@]} > 0 )); then
+    pin_section+=$'\n\n'"_\`terragrunt-apply: force\` goes past a plan that differs from its pin._"
+  fi
+fi
+
 tremvok::summary "## Terragrunt plan"
 tremvok::summary ""
 tremvok::summary "| Stack | Result | Plan |"
 tremvok::summary "|:--|:--|:--|"
 tremvok::summary "$rows"
+if [[ -n "$pin_section" ]]; then
+  tremvok::summary "$pin_section"
+fi
+
+# ── a dispatched leg: authorised by the run that dispatched it ───────────────────────────
+# A caller that splits one estate into per-environment legs, each in its own GitHub environment,
+# dispatches each leg's workflow from one parent job. The leg's own event is workflow_dispatch,
+# which authorises nothing, and its GITHUB_ACTOR is whoever the parent dispatched as. So the leg
+# reads the parent run itself and re-derives the authorisation from it, exactly as if it were
+# that run:
+#
+#   the run          this repository, the named caller workflow, still in progress, and that
+#                    workflow file as the default branch has it: a pull request cannot edit
+#                    the parent into dispatching legs it would not have
+#   pull_request_review   for the pull request this leg names and the commit it checked out,
+#                    with an independent approval given FOR that commit (approval-gate.sh with
+#                    APPROVED_COMMIT). The run object carries no review, and an approval that
+#                    names the commit is what makes an edited old review useless here
+#   push             of the commit this leg checked out, to the default branch, then the
+#                    existing merged-pull-request path against that commit
+#   force            started by a login in terragrunt-apply-operators
+#
+# Anything else, an API error and a missing field included, plans and reports why. Run only on
+# workflow_dispatch: every other event already carries its own authorisation.
+via_run=false
+via_run_ok=false
+via_run_started=""
+via_run_title=""
+via_run_reason=""
+via_run_event=""
+via_run_sha=""
+via_run_actor=""
+
+# The commit a dispatched leg actually checked out, read from disk. HEAD_SHA is no help here:
+# action.yml takes it from `pull_request.head.sha || github.sha`, and a dispatched leg has no
+# pull_request payload, so it is the tip of the branch the leg was dispatched on. The example
+# leg checks out refs/pull/N/merge for a pull request, a merge commit whose second parent is the
+# pull request's head, and that head is what a parent review run reports as its head_sha. Anything
+# unreadable keeps HEAD_SHA, which can only make a comparison fail, never pass.
+leg_checkout_sha() {
+  local sha
+  if [[ -n "$PR_NUMBER" ]] && sha="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' 2>/dev/null)" && [[ -n "$sha" ]]; then
+    printf '%s' "$sha"
+  elif sha="$(git rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" && [[ -n "$sha" ]]; then
+    printf '%s' "$sha"
+  else
+    printf '%s' "$HEAD_SHA"
+  fi
+}
+if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$AUTHORISED_BY_RUN" ]]; then
+  # Also where the leg's own check run lands: on the commit it ran, not on the default branch.
+  HEAD_SHA="$(leg_checkout_sha)"
+fi
+
+github_get() { # path
+  curl --silent --show-error --fail --location --retry 2 --max-time 20 \
+    --header "authorization: Bearer ${AUTH_TOKEN:-${GITHUB_TOKEN:-}}" \
+    --header 'accept: application/vnd.github+json' \
+    --header 'x-github-api-version: 2022-11-28' \
+    "${GITHUB_API_URL:-https://api.github.com}$1"
+}
+
+# Returns non-zero with via_run_reason set. Called as an `if` condition, so errexit is off inside
+# it and every step checks its own result: a failure here must become a reason, never an exit.
+read_authorising_run() {
+  local id="$AUTHORISED_BY_RUN" wf="$AUTHORISING_WORKFLOW" run repo path status branch
+  local want_repo default blob_default blob_run
+  if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+    via_run_reason="terragrunt-authorised-by-run must be a run id, digits only"
+    return 1
+  fi
+  if [[ -z "$wf" ]]; then
+    via_run_reason="terragrunt-authorised-by-run needs terragrunt-authorising-workflow to name the workflow allowed to authorise it"
+    return 1
+  fi
+  [[ "$wf" == */* ]] || wf=".github/workflows/${wf}"
+  if [[ ! "$wf" =~ ^[A-Za-z0-9._/-]+$ || "$wf" == *..* ]]; then
+    via_run_reason="terragrunt-authorising-workflow is not a workflow path"
+    return 1
+  fi
+  if ! run="$(github_get "/repos/${GITHUB_REPOSITORY}/actions/runs/${id}" 2>/dev/null)" \
+    || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$run"; then
+    via_run_reason="run ${id} could not be read, so this leg cannot tell what authorised it"
+    return 1
+  fi
+  repo="$(jq -r '.repository.full_name // empty' <<<"$run" | tr '[:upper:]' '[:lower:]')"
+  path="$(jq -r '.path // empty' <<<"$run")"
+  path="${path%%@*}"
+  status="$(jq -r '.status // empty' <<<"$run")"
+  branch="$(jq -r '.head_branch // empty' <<<"$run")"
+  via_run_event="$(jq -r '.event // empty' <<<"$run")"
+  via_run_sha="$(jq -r '.head_sha // empty' <<<"$run")"
+  via_run_actor="$(jq -r '.triggering_actor.login // .actor.login // empty' <<<"$run")"
+  via_run_started="$(jq -r '.run_started_at // empty' <<<"$run")"
+  via_run_title="$(jq -r '.display_title // empty' <<<"$run")"
+  want_repo="$(printf '%s' "${GITHUB_REPOSITORY:-}" | tr '[:upper:]' '[:lower:]')"
+
+  if [[ -z "$repo" || "$repo" != "$want_repo" ]]; then
+    via_run_reason="run ${id} is not a run of this repository"
+    return 1
+  fi
+  if [[ -z "$path" || "$path" != "$wf" ]]; then
+    via_run_reason="run ${id} is a run of ${path:-an unnamed workflow}, not of ${wf}"
+    return 1
+  fi
+  if [[ "$status" != "in_progress" ]]; then
+    via_run_reason="run ${id} is ${status:-of unknown status}, not in progress"
+    return 1
+  fi
+  if [[ -z "$via_run_event" || -z "$via_run_sha" ]]; then
+    via_run_reason="run ${id} names no event or commit"
+    return 1
+  fi
+  default="$DEFAULT_BRANCH"
+  if [[ -z "$default" ]]; then
+    default="$(github_get "/repos/${GITHUB_REPOSITORY}" 2>/dev/null | jq -r '.default_branch // empty' 2>/dev/null)"
+  fi
+  if [[ -z "$default" ]]; then
+    via_run_reason="the default branch could not be read, so this leg cannot tell whether run ${id} ran its copy of ${wf}"
+    return 1
+  fi
+  # The same blob at the run's commit and on the default branch. A pull-request run takes the
+  # workflow from the pull request, so this is what stops one that edits the parent.
+  blob_default="$(github_get "/repos/${GITHUB_REPOSITORY}/contents/${wf}?ref=${default}" 2>/dev/null | jq -r '.sha // empty' 2>/dev/null)"
+  blob_run="$(github_get "/repos/${GITHUB_REPOSITORY}/contents/${wf}?ref=${via_run_sha}" 2>/dev/null | jq -r '.sha // empty' 2>/dev/null)"
+  if [[ -z "$blob_default" || -z "$blob_run" ]]; then
+    via_run_reason="${wf} could not be read at run ${id}'s commit and on ${default}, so this leg cannot tell whether the run used the default branch's copy"
+    return 1
+  fi
+  if [[ "$blob_default" != "$blob_run" ]]; then
+    via_run_reason="run ${id} ran a copy of ${wf} that differs from ${default}'s"
+    return 1
+  fi
+
+  # force is the operator's say-so, checked against via_run_actor in the decision below. It is
+  # still tied to what the operator started: a run id is not a secret, so without this a
+  # dispatcher who is not an operator could replay an operator's in-progress run against a
+  # commit of their own choosing and have it applied under the operator's name.
+  #   - the run is a manual dispatch, the only event that asks for force;
+  #   - it was started for the commit this leg checked out, or, for a pull request, whose head
+  #     a dispatch run cannot name, its title says that pull request (the example parent sets
+  #     `run-name` to carry it).
+  if [[ "$APPLY" == "force" ]]; then
+    if [[ "$via_run_event" != "workflow_dispatch" ]]; then
+      via_run_reason="run ${id} was started by a ${via_run_event} event, and terragrunt-apply: force is only authorised by a manual dispatch"
+      return 1
+    fi
+    if [[ -n "$PR_NUMBER" ]]; then
+      if [[ "$via_run_title" != *"pull request ${PR_NUMBER})" ]]; then
+        via_run_reason="run ${id} was not started for pull request #${PR_NUMBER} (its title is \"${via_run_title:-empty}\")"
+        return 1
+      fi
+    elif [[ "$via_run_sha" != "$HEAD_SHA" ]]; then
+      via_run_reason="run ${id} was started for ${via_run_sha:0:12}, and this leg checked out ${HEAD_SHA:0:12}"
+      return 1
+    fi
+    return 0
+  fi
+
+  case "$via_run_event" in
+    pull_request_review)
+      if [[ -z "$PR_NUMBER" ]]; then
+        via_run_reason="run ${id} was started by a review, and this leg names no pull request (terragrunt-pull-request)"
+        return 1
+      fi
+      if ! jq -e --argjson n "$PR_NUMBER" '[.pull_requests[]?.number] | index($n) != null' >/dev/null 2>&1 <<<"$run"; then
+        via_run_reason="run ${id} was started by a review of another pull request than #${PR_NUMBER}"
+        return 1
+      fi
+      # The run object does not say which review started it, so an approval already standing on
+      # this commit would otherwise be spent by anybody's later comment. Only an approval given
+      # since the run started counts (approval-gate.sh, APPROVED_SINCE).
+      if [[ -z "$via_run_started" ]]; then
+        via_run_reason="run ${id} names no start time, so this leg cannot tell whether an approval was given for it"
+        return 1
+      fi
+      ;;
+    push)
+      if [[ "$branch" != "$default" ]]; then
+        via_run_reason="run ${id} was started by a push to ${branch:-an unnamed branch}, not to ${default}"
+        return 1
+      fi
+      ;;
+    *)
+      via_run_reason="run ${id} was started by a ${via_run_event} event, which authorises no apply"
+      return 1
+      ;;
+  esac
+  if [[ "$via_run_sha" != "$HEAD_SHA" ]]; then
+    via_run_reason="run ${id} was started for ${via_run_sha:0:12}, and this leg checked out ${HEAD_SHA:0:12}"
+    return 1
+  fi
+  return 0
+}
+
+if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$AUTHORISED_BY_RUN" ]]; then
+  via_run=true
+  if read_authorising_run; then
+    via_run_ok=true
+    tremvok::log "authorised by run ${AUTHORISED_BY_RUN}: ${via_run_event} of ${via_run_sha:0:12} by @${via_run_actor:-unknown}"
+  else
+    tremvok::warn "not authorised by run ${AUTHORISED_BY_RUN}: ${via_run_reason}. This leg plans only."
+  fi
+fi
 
 # ── which pull request authorises this run ───────────────────────────────────────────────
 # A pull_request or pull_request_review carries the number in its event. A push does not, and
@@ -545,13 +937,20 @@ merge_lookup_unreadable=false
 # Set instead of failing inline. See the report chain and the bottom of this file.
 merge_lookup_failed=false
 lookup_sha="${GITHUB_SHA:-$HEAD_SHA}"
-if [[ -z "$PR_NUMBER" && "$EVENT_NAME" == "push" ]] && tremvok::is_true "$APPLY_ON_MERGE"; then
+# A leg authorised by a push run asks the same question about the commit that run pushed, which
+# read_authorising_run has already matched to the commit this leg checked out.
+merge_event="$EVENT_NAME"
+if [[ "$via_run_ok" == true && "$via_run_event" == "push" ]]; then
+  merge_event=push
+  lookup_sha="$via_run_sha"
+fi
+if [[ -z "$PR_NUMBER" && "$merge_event" == "push" ]] && tremvok::is_true "$APPLY_ON_MERGE"; then
   merge_gate=true
   merged_pr_status=0
   # `|| merged_pr_status=$?` rather than a bare assignment: under `set -e` the assignment's
   # failure would kill the run, and the exit code is the whole signal. 0 found, 2 no merged
   # pull request, 1 unreadable, never collapsed.
-  merged_pr="$(SHA="$lookup_sha" "$RESOLVE_MERGED_PR_BIN" 2>/dev/null)" \
+  merged_pr="$(SHA="$lookup_sha" REQUIRE_BASE="$MERGE_IS_APPROVAL" "$RESOLVE_MERGED_PR_BIN" 2>/dev/null)" \
     || merged_pr_status=$?
   case "$merged_pr_status" in
     0) tremvok::log "this commit was merged from pull request #${merged_pr}" ;;
@@ -627,6 +1026,9 @@ if [[ "$EVENT_NAME" == "pull_request_review" ]]; then
   if review_spends_approval; then
     apply_authorised=true
   fi
+elif [[ "$via_run_ok" == true && "$via_run_event" == "pull_request_review" ]]; then
+  # The parent's review, re-read below: only an approval given for this commit counts.
+  apply_authorised=true
 elif [[ -n "$merged_pr" ]]; then
   apply_authorised=true
 fi
@@ -634,12 +1036,20 @@ fi
 # ── decide whether this run may apply ────────────────────────────────────────────────────
 approver_list=""
 approval_readable=true
+# Empty except on a leg authorised by a review run, where an approval counts only if it was
+# given for the commit the run was started for.
+approved_commit=""
+approved_since=""
+if [[ "$via_run_ok" == true && "$via_run_event" == "pull_request_review" ]]; then
+  approved_commit="$via_run_sha"
+  approved_since="$via_run_started"
+fi
 if [[ -n "$gate_pr" ]]; then
   # Captured to a variable first: `if ! x="$(cmd)"` keeps the command's exit status, which is
   # the whole point here. An unreadable review list must never look like "nobody approved" —
   # but it must not fail a run that was only ever going to plan either, so it is recorded and
   # enforced at the apply decision below.
-  if approvers_raw="$(PR_NUMBER="$gate_pr" "${here}/approval-gate.sh" 2>/dev/null)"; then
+  if approvers_raw="$(PR_NUMBER="$gate_pr" APPROVED_COMMIT="$approved_commit" APPROVED_SINCE="$approved_since" "${here}/approval-gate.sh" 2>/dev/null)"; then
     while IFS= read -r who; do
       [[ -n "$who" ]] && approver_list="${approver_list}@${who} "
     done <<<"$approvers_raw"
@@ -659,6 +1069,8 @@ standing_approval=false
 # action_required check already blocks the merge, so a red job on every API blip buys nothing;
 # on a push nothing blocks, so refusing has to be loud or it is silence.
 apply_refused=false
+# A dispatched leg named a run, and that run did not authorise this apply. Plans and reports.
+run_rejected=false
 case "$APPLY" in
   never)
     apply_reason="apply is disabled for this run"
@@ -668,18 +1080,48 @@ case "$APPLY" in
     # approve a pull request can already merge it, which is why the approval path grants no new
     # power; forcing one does, so it is restricted to a named list and fails closed when that
     # list is empty rather than defaulting to "whoever pressed the button".
-    actor_lc="$(printf '%s' "${GITHUB_ACTOR:-}" | tr '[:upper:]' '[:lower:]')"
     operators_lc="$(printf '%s' "$APPLY_OPERATORS" | tr ',' '\n' | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    is_operator() { # login
+      local who
+      who="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+      [[ -n "$who" ]] && printf '%s\n' "$operators_lc" | grep -Fxq -- "$who"
+    }
     if [[ -z "${APPLY_OPERATORS//[[:space:]]/}" ]]; then
       tremvok::fail "terragrunt-apply: force needs terragrunt-apply-operators to list who may do it. Empty means nobody, so this run refuses rather than applying on the strength of a flag."
-    elif ! printf '%s\n' "$operators_lc" | grep -Fxq "$actor_lc"; then
+    elif [[ "$via_run" == true ]]; then
+      # A dispatched leg's own actor is whoever the parent dispatched as, so the login that
+      # counts is the one that started the parent run, read from the API.
+      if [[ "$via_run_ok" != true ]]; then
+        run_rejected=true
+        apply_reason="$via_run_reason"
+      elif ! is_operator "$via_run_actor"; then
+        run_rejected=true
+        apply_reason="run ${AUTHORISED_BY_RUN} was started by @${via_run_actor:-unknown}, who is not in terragrunt-apply-operators"
+      else
+        may_apply=true
+        apply_reason="applied by hand by @${via_run_actor} through run ${AUTHORISED_BY_RUN}"
+      fi
+    elif ! is_operator "${GITHUB_ACTOR:-}"; then
       tremvok::fail "${GITHUB_ACTOR:-this actor} is not in terragrunt-apply-operators, so cannot force an apply."
+    else
+      may_apply=true
+      apply_reason="applied by hand by @${GITHUB_ACTOR:-unknown}"
     fi
-    may_apply=true
-    apply_reason="applied by hand by @${GITHUB_ACTOR:-unknown}"
     ;;
   auto|*)
-    if [[ -n "$approver_list" && "$apply_authorised" == true ]]; then
+    # A leg whose named run was not accepted. First, because whatever else this run can read
+    # (a standing approval, a merged pull request) is not what it was asked to apply on.
+    if [[ "$via_run" == true && "$via_run_ok" != true ]]; then
+      run_rejected=true
+      apply_reason="$via_run_reason"
+    # Next: only the merge applies here, so an approval event on the pull request must not, and
+    # telling somebody to dismiss a review and re-approve would send them the wrong way.
+    elif [[ "$MERGE_IS_APPROVAL" == true && -n "$merged_pr" ]]; then
+      may_apply=true
+      apply_reason="merged as #${merged_pr}"
+    elif [[ "$MERGE_IS_APPROVAL" == true && -n "$PR_NUMBER" ]]; then
+      apply_reason="it has not merged yet"
+    elif [[ -n "$approver_list" && "$apply_authorised" == true ]]; then
       may_apply=true
       if [[ -n "$merged_pr" ]]; then
         apply_reason="approved by ${approver_list} on #${merged_pr}"
@@ -702,6 +1144,9 @@ case "$APPLY" in
       if [[ -n "$merged_pr" ]] && (( plan_changes > 0 )); then
         apply_refused=true
       fi
+    elif [[ "$via_run_ok" == true && "$via_run_event" == "pull_request_review" ]]; then
+      run_rejected=true
+      apply_reason="#${gate_pr} has no independent approval given for ${via_run_sha:0:12}, the commit run ${AUTHORISED_BY_RUN} was started for"
     elif [[ -n "$merged_pr" ]]; then
       apply_reason="#${merged_pr} was merged without an independent approval"
     elif [[ -n "$PR_NUMBER" ]]; then
@@ -730,6 +1175,30 @@ if (( plan_failures > 0 )) && [[ "$may_apply" == true ]]; then
   apply_reason="${plan_failures} stack(s) failed to plan"
 fi
 
+# A plan that differs from its pin is not the plan the change was reviewed as making, so the run
+# fails, applies nothing and comes before the hold. `force` goes past it, as it goes past the hold,
+# and the pin table still shows what differed.
+pin_failed=false
+if (( ${#pin_mismatches[@]} > 0 )); then
+  if [[ "$APPLY" == "force" ]]; then
+    tremvok::warn "the plan differs from its pin in ${pin_mismatches[*]}; terragrunt-apply: force goes past it."
+  else
+    pin_failed=true
+    if [[ "$may_apply" == true ]]; then
+      may_apply=false
+      apply_reason="the plan differs from its pin in ${pin_mismatches[*]}"
+    fi
+  fi
+fi
+
+# After the decision rather than inside it, so it holds whatever authorised the apply.
+apply_held=false
+if [[ "$may_apply" == true && "$holds_destroys" == true ]] && (( ${#destroying[@]} > 0 )); then
+  may_apply=false
+  apply_held=true
+  apply_reason="the plan destroys, replaces or forgets something in ${destroying[*]}"
+fi
+
 # Gated on plan_changes so a clean plan says nothing. Warning about nothing outstanding is
 # noise, and noise is how a warning stops being read.
 if [[ "$may_apply" != true ]] && (( plan_changes > 0 )); then
@@ -742,17 +1211,28 @@ fi
 
 # ── the pull-request comment ─────────────────────────────────────────────────────────────
 # Rendered against gate_pr, so a merge comments on the pull request it was merged from. One
-# sticky comment keyed `<!-- tremvok:terragrunt -->`, edited in place by notify-pr.sh, so the
-# merged pull request's plan comment gains the apply outcome rather than a second comment.
+# sticky comment per check name (`<!-- tremvok:terragrunt -->` for the default), edited in place
+# by notify-pr.sh, so the merged pull request's plan comment gains the apply outcome rather than
+# a second comment.
 gate_section=""
 if [[ -n "$gate_pr" ]]; then
   if [[ "$may_apply" == true ]]; then
     gate_section=$(printf '### Apply\n\n⏳ **%s — applying now.**\n\nThis section is rewritten when the run finishes.\n' "$apply_reason")
+  elif [[ "$pin_failed" == true ]]; then
+    # Before "Nothing to apply": a plan with no changes is still not the plan its pin promised.
+    # shellcheck disable=SC2016  # Markdown backticks in printf format; not shell expressions
+    gate_section=$(printf '### Apply\n\n⛔ **Held: the plan differs from its pin in %s.**\n\nNothing is applied while it does. Fix the change or the pin, or apply it by hand with `terragrunt-apply: force`.\n' "${pin_mismatches[*]}")
   elif (( plan_changes == 0 && plan_failures == 0 )); then
     gate_section=$(printf '### Apply\n\n✅ **Nothing to apply.** Every affected stack planned clean.\n')
   elif [[ "$apply_refused" == true ]]; then
     # shellcheck disable=SC2016  # Markdown backticks in printf format; not shell expressions
     gate_section=$(printf '### Apply\n\n❌ **%s.**\n\nNothing was applied. Retry the run, or check the token still has `pull-requests: read`.\n' "$(capitalize "$apply_reason")")
+  elif [[ "$apply_held" == true ]]; then
+    # shellcheck disable=SC2016  # Markdown backticks in printf format; not shell expressions
+    gate_section=$(printf '### Apply\n\n⛔ **Held: %s.**\n\nNothing was applied. Read the plan, then apply it by hand with `terragrunt-apply: force`.\n' "$apply_reason")
+  elif [[ "$run_rejected" == true ]]; then
+    # shellcheck disable=SC2016  # Markdown backticks in printf format; not shell expressions
+    gate_section=$(printf '### Apply\n\n🔒 **Not applied: %s.**\n\nThis leg takes its authorisation from the run that dispatched it (`terragrunt-authorised-by-run`), read from the API, and that run did not authorise an apply.\n' "$apply_reason")
   elif [[ "$standing_approval" == true ]]; then
     # Deliberately not the "waiting for an approval" wording below: an approval is standing,
     # and saying it is not would send the reviewer to look for a review they already left.
@@ -761,6 +1241,8 @@ if [[ -n "$gate_pr" ]]; then
   elif [[ -n "$merged_pr" ]]; then
     # shellcheck disable=SC2016  # Markdown backticks in printf format; not shell expressions
     gate_section=$(printf '### Apply\n\n⚠️ **%s, so the affected stacks were not applied.**\n\nThis is reported rather than failed: an unapproved merge is a branch-protection matter, not a broken build. The stacks stay unapplied until someone applies them, and the scheduled drift run keeps reporting them. Re-run with `terragrunt-apply: force` to apply them by hand.\n' "$(capitalize "$apply_reason")")
+  elif [[ "$MERGE_IS_APPROVAL" == true && -n "$PR_NUMBER" ]]; then
+    gate_section=$(printf '### Apply\n\n📝 **Nothing is applied until this merges.** The merge is the approval here, so read the plan before merging.\n')
   else
     gate_section=$(printf '### Apply\n\n🔒 **%s.**\n\nApproving this pull request applies the stacks above — the run picks up the merge result, exactly what lands on the default branch — and the merge unblocks once it passes.\n' "$(capitalize "$apply_reason")")
   fi
@@ -776,6 +1258,9 @@ render_comment() {
   {
     printf '## Terragrunt plan\n\n'
     printf '| Stack | Result | Plan |\n|:--|:--|:--|\n%s\n' "$rows"
+    if [[ -n "$pin_section" ]]; then
+      printf '%s\n\n' "$pin_section"
+    fi
     printf '%s\n' "$details"
     if [[ -n "$RUN_URL" ]]; then
       printf '\n_[Full output in the workflow run](%s); credential-shaped values are redacted._\n' "$RUN_URL"
@@ -786,9 +1271,32 @@ render_comment() {
   } >"${WORK_DIR}/comment.md"
 }
 
+# Keyed by the check name, so runs that split one estate (one per environment, say) each keep
+# their own comment instead of overwriting one. The default check keeps the key it always had.
+comment_key() {
+  local slug
+  if [[ "$CHECK_NAME" == "Terragrunt apply" ]]; then
+    printf 'terragrunt'
+    return 0
+  fi
+  slug="$(printf '%s' "$CHECK_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' '-' | sed -e 's/^-*//' -e 's/-*$//')"
+  # A name with no alphanumerics has no slug to use, and a name that is only "terragrunt" would
+  # take the default run's key; give each a key of its own. Names that differ only in
+  # punctuation still share a slug, so keep check names distinguishable by their words.
+  if [[ -z "$slug" ]]; then
+    slug="$(printf '%s' "$CHECK_NAME" | cksum | cut -d' ' -f1)"
+  elif [[ "$slug" == "terragrunt" ]]; then
+    slug="terragrunt-name"
+  fi
+  case "$slug" in
+    terragrunt*) printf '%s' "$slug" ;;
+    *) printf 'terragrunt-%s' "$slug" ;;
+  esac
+}
+
 post_comment() {
   [[ -n "$gate_pr" ]] || return 0
-  PR_NUMBER="$gate_pr" COMMENT_KEY="terragrunt" BODY_FILE="${WORK_DIR}/comment.md" \
+  PR_NUMBER="$gate_pr" COMMENT_KEY="$(comment_key)" BODY_FILE="${WORK_DIR}/comment.md" \
     "${here}/notify-pr.sh" || tremvok::warn "the plan comment did not post."
 }
 
@@ -817,9 +1325,16 @@ if [[ "$may_apply" == true ]]; then
       while IFS= read -r assignment; do
         [[ -n "$assignment" ]] && stack_env+=( "$assignment" )
       done < <(stack_env_for "$stack")
+      # A pinned stack applies the plan its pin was checked against, or nothing: a plan made now
+      # was never compared with it. That is what the hold does to a plan an apply makes itself.
+      hold_stack="$holds_destroys"
+      if [[ "$APPLY" != "force" ]] && grep -Fxq -- "$stack" <<<"$pinned_stacks"; then
+        hold_stack=true
+      fi
       env ${stack_env[@]+"${stack_env[@]}"} \
         PLAN_DIR="${WORK_DIR}/plan/$(sanitize "$stack")" \
         TG_ROLLING="$(rolling_for "$stack")" TG_ROLLING_PAUSE="$ROLLING_PAUSE" \
+        TG_HOLD_DESTROYS="$hold_stack" \
         "${here}/terragrunt-run.sh" apply "$stack" "$out"
       code=$?
       set -e
@@ -853,12 +1368,12 @@ if [[ "$applied" == true && -n "$gate_pr" ]]; then
 fi
 
 # ── report ───────────────────────────────────────────────────────────────────────────────
-# The arms below are in the SAME order as the gate_section arms above (applied, then clean,
-# then refused, then the rest), so the check run and the pull-request comment can never say
-# different things about one run. The two extra arms have no counterpart in gate_section
-# because neither can coexist with a comment: a plan failure is reported in the rows, and an
-# unreadable commit-to-pull-request lookup leaves gate_pr empty, so there is no thread to
-# comment on.
+# The arms below are in the SAME order as the gate_section arms above (applied, then a pin that
+# differs, then clean, then refused, then the rest), so the check run and the pull-request
+# comment can never say different things about one run. The two extra arms have no counterpart
+# in gate_section because neither can coexist with a comment: a plan failure is reported in the
+# rows, and an unreadable commit-to-pull-request lookup leaves gate_pr empty, so there is no
+# thread to comment on.
 if (( plan_failures > 0 )); then
   conclusion="failure"
   title="${plan_failures} stack(s) failed to plan"
@@ -881,6 +1396,12 @@ elif [[ "$applied" == true ]]; then
   if [[ -n "$PR_NUMBER" ]]; then
     summary="${summary} Safe to merge."
   fi
+elif [[ "$pin_failed" == true ]]; then
+  # Before "No changes to apply", as in gate_section, and red whatever the event: on a pull
+  # request it is what the pin is for, and after a merge nothing else would block.
+  conclusion="failure"
+  title="Plan differs from its pin"
+  summary="The plan differs from its pin in ${pin_mismatches[*]}. Nothing was applied. Fix the change or the pin, or apply it by hand with terragrunt-apply: force."
 elif (( plan_changes == 0 )); then
   # Before the refusal, exactly as gate_section puts "Nothing to apply" before it. An
   # unreadable review list on a run that would have applied nothing is not a failure, and
@@ -894,6 +1415,18 @@ elif [[ "$apply_refused" == true ]]; then
   conclusion="failure"
   title="Could not check the approval"
   summary="The reviews of #${merged_pr} could not be read, so this run cannot tell whether the merge was approved. Nothing was applied."
+elif [[ "$apply_held" == true ]]; then
+  # Red for the same reason: nothing blocks a merge that has already happened.
+  conclusion="failure"
+  title="Apply held: a plan destroys"
+  summary="$(capitalize "$apply_reason"). Nothing was applied. Read the plan, then apply it by hand with terragrunt-apply: force."
+elif [[ "$run_rejected" == true ]]; then
+  # Blocking where it lands on a pull request's head, as the arms below are; on a commit already
+  # on the branch there is no merge to block.
+  conclusion="neutral"
+  if [[ -n "$PR_NUMBER" ]]; then conclusion="action_required"; fi
+  title="Not applied: the dispatching run did not authorise it"
+  summary="${plan_changes} stack(s) have pending changes and none were applied — ${apply_reason}. This leg takes its authorisation from the run named by terragrunt-authorised-by-run."
 elif [[ "$standing_approval" == true ]]; then
   # Blocking, like the arm below and for the same reason: the pending changes are not applied
   # and the merge must wait for them. Only the title and the summary differ, because this
@@ -901,6 +1434,11 @@ elif [[ "$standing_approval" == true ]]; then
   conclusion="action_required"
   title="Approved, but not applied for this commit"
   summary="${plan_changes} stack(s) have pending changes. #${gate_pr} carries an approval by ${approver_list}, but no apply has run for this commit: an approval applies the commit it was given for, and this run was not started by one. Dismiss the approval and re-approve to apply this commit now, or re-run with terragrunt-apply: force."
+elif [[ "$MERGE_IS_APPROVAL" == true && -n "$PR_NUMBER" ]]; then
+  # Nothing has to happen before this merge, so the check must not block it.
+  conclusion="success"
+  title="Planned; nothing applied until it merges"
+  summary="${plan_changes} stack(s) have pending changes. The merge is the approval here, so read the plan before merging."
 elif [[ -n "$PR_NUMBER" ]]; then
   # Not a failure and not a success: there is real work outstanding and a human has to
   # authorise it. `action_required` is the only conclusion that says so and still blocks.
@@ -951,3 +1489,7 @@ tremvok::set_output approvers "$approver_list"
   || tremvok::fail "could not read the pull requests for ${lookup_sha}, so this run cannot tell which pull request authorised the merge, or whether it was approved. Nothing was applied."
 [[ "$apply_refused" != true ]] \
   || tremvok::fail "could not read the reviews of #${merged_pr}, so this run refuses to apply ${plan_changes} stack(s) that may never have been approved."
+[[ "$apply_held" != true ]] \
+  || tremvok::fail "$(capitalize "$apply_reason"). Nothing was applied. Read the plan, then apply it by hand with terragrunt-apply: force."
+[[ "$pin_failed" != true ]] \
+  || tremvok::fail "the plan differs from its pin in ${pin_mismatches[*]}. Nothing was applied. Fix the change or the pin, or apply it by hand with terragrunt-apply: force."

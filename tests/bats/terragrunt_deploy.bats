@@ -17,18 +17,30 @@ setup() {
   export CHANGED_FILES="${WORK}/changed.txt"
   export WORK_DIR="${WORK}/tg"
   export HEAD_SHA=abc123
+  export GITHUB_REF_NAME=main
   export APPROVERS='[]'
 
   # `terragrunt` whose plan exit code is the interesting variable: 0 no changes, 2 changes,
-  # anything else an error. That is the contract `-detailed-exitcode` gives.
+  # anything else an error. That is the contract `-detailed-exitcode` gives. It saves a plan the
+  # way tofu does, so an apply goes down the path a real one takes.
   stub_script terragrunt <<'STUBEOF'
 #!/usr/bin/env bash
 printf 'terragrunt %s (cwd=%s)\n' "$*" "${PWD##*/}" >>"${STUB_LOG}"
 printf '%s ARM_ACCESS_KEY=%s\n' "$1" "${ARM_ACCESS_KEY:-<unset>}" >>"${STUB_LOG}.env"
 printf '%s TG_ROLLING=%s\n' "$1" "${TG_ROLLING:-<unset>}" >>"${STUB_LOG}.env"
+printf '%s TG_HOLD_DESTROYS=%s\n' "$1" "${TG_HOLD_DESTROYS:-<unset>}" >>"${STUB_LOG}.env"
 case "$1" in
   init) exit 0 ;;
-  plan) printf 'Plan: 1 to add, 0 to change, 0 to destroy.\n'; exit "${PLAN_EXIT:-2}" ;;
+  plan)
+    for arg in "$@"; do
+      case "$arg" in -out=*) printf 'saved plan\n' >"${arg#-out=}" ;; esac
+    done
+    printf '%s\n' "${PLAN_SUMMARY:-Plan: 1 to add, 0 to change, 0 to destroy.}"; exit "${PLAN_EXIT:-2}" ;;
+  show)
+    if [ -n "${SHOW_EXIT:-}" ]; then exit "$SHOW_EXIT"; fi
+    actions="${PLAN_ACTIONS:-}"
+    if [ -z "$actions" ]; then actions='["create"]'; fi
+    printf '{"resource_changes":[{"change":{"actions":%s}}]}\n' "$actions"; exit 0 ;;
   apply) printf 'Apply complete.\n'; exit "${APPLY_EXIT:-0}" ;;
 esac
 exit 0
@@ -41,6 +53,10 @@ STUBEOF
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >>"${STUB_LOG}"
 case "$*" in
+  *"/actions/runs/"*)
+    printf '%s' "${PARENT_RUN:-{\}}"; exit "${PARENT_RUN_EXIT:-0}" ;;
+  *"/contents/"*"ref=main"*) printf '{"sha":"%s"}' "${DEFAULT_BLOB:-blob1}" ;;
+  *"/contents/"*) printf '{"sha":"%s"}' "${RUN_BLOB:-blob1}" ;;
   *"/commits/"*"/pulls"*)
     printf '%s' "${MERGED_PULLS:-[]}"; exit "${MERGED_PULLS_EXIT:-0}" ;;
   *"/reviews?"*)
@@ -54,7 +70,7 @@ esac
 STUBEOF
 }
 
-merged() { export MERGED_PULLS='[{"number":123,"merged_at":"2026-08-18T10:00:00Z"}]'; }
+merged() { export MERGED_PULLS='[{"number":123,"merged_at":"2026-08-18T10:00:00Z","base":{"ref":"main"}}]'; }
 
 approved() {
   export APPROVERS='[{"user":{"login":"reviewer"},"state":"APPROVED","submitted_at":"2026-08-18T10:00:00Z"}]'
@@ -1016,4 +1032,728 @@ STUBEOF
     run bash "${SCRIPTS}/deploy-terragrunt.sh"
   [ "$status" -eq 0 ]
   grep -q '^apply TG_ROLLING_PAUSE=900$' "${STUB_LOG}.env"
+}
+
+# ── a merge with nobody to approve it ────────────────────────────────────────────────────
+#
+# `without-approval` is the only path that applies with no review, so these pin what it does NOT
+# do as closely as what it does: a direct push, an unreadable lookup and a failed plan apply
+# nothing, and a pull request's check asks for nothing first.
+
+@test "without-approval: a merge from a pull request applies with no review at all" {
+  merged
+  APPLY_ON_MERGE=without-approval EVENT_NAME=push run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'Applied.*merged as #123' "${WORK_DIR}/comment.md"
+}
+
+@test "without-approval: unreadable reviews do not matter, because no review was needed" {
+  merged
+  REVIEWS_EXIT=22 APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+}
+
+@test "without-approval: a direct push applies nothing, because no merge authorised it" {
+  APPLY_ON_MERGE=without-approval EVENT_NAME=push run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "without-approval: an unreadable lookup fails and applies nothing, because it may be a direct push" {
+  MERGED_PULLS_EXIT=22 APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "without-approval: a failed plan blocks the apply" {
+  merged
+  PLAN_EXIT=1 APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "without-approval: a pull request plans, and its check asks for nothing first" {
+  PR_NUMBER=42 APPLY_ON_MERGE=without-approval EVENT_NAME=pull_request \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'Nothing is applied until this merges' "${WORK_DIR}/comment.md"
+  grep -q '"conclusion": "success"' "$STUB_LOG"
+  refute grep -q '"conclusion": "action_required"' "$STUB_LOG"
+}
+
+@test "without-approval: a standing approval on a pull request sends nobody to re-approve" {
+  approved
+  PR_NUMBER=42 APPLY_ON_MERGE=without-approval EVENT_NAME=pull_request \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'Dismiss the approval' "${WORK_DIR}/comment.md"
+}
+
+@test "without-approval: an approval event on an open pull request applies nothing" {
+  approved
+  PR_NUMBER=42 APPLY_ON_MERGE=without-approval EVENT_NAME=pull_request_review REVIEW_STATE=approved \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "without-approval: a merge into another branch is no merge into this one" {
+  export MERGED_PULLS='[{"number":7,"merged_at":"2026-08-18T10:00:00Z","base":{"ref":"develop"}}]'
+  APPLY_ON_MERGE=without-approval EVENT_NAME=push run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "scope direct: a merge applies the stack it changed" {
+  merged
+  SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value stacks)" = "1" ]
+  [ "$(output_value applied)" = "true" ]
+}
+
+@test "scope direct: a merge of a shared file plans nothing and says so" {
+  merged
+  printf 'terraform/root.hcl\n' >changed.txt
+  SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value stacks)" = "0" ]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+  [[ "$output" == *"terraform/root.hcl belongs to no single stack"* ]]
+}
+
+@test "an unknown scope fails rather than running as changed" {
+  SCOPE=Direct run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"terragrunt-scope must be"* ]]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+}
+
+destroying() { export PLAN_ACTIONS='["delete","create"]' PLAN_SUMMARY='Plan: 1 to add, 0 to change, 1 to destroy.'; }
+
+@test "the hold applies nothing, fails the run, and names the stack" {
+  merged
+  destroying
+  HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'Held: the plan destroys, replaces or forgets something in aws/prod/api' "${WORK_DIR}/comment.md"
+  [[ "$output" == *"apply it by hand with terragrunt-apply: force"* ]]
+  grep -q '"conclusion": "failure"' "$STUB_LOG"
+}
+
+@test "the hold stops an approved apply too" {
+  approved
+  destroying
+  HOLD_DESTROYS=true PR_NUMBER=42 EVENT_NAME=pull_request_review REVIEW_STATE=approved \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "force goes past the hold, because that is somebody who read the plan" {
+  destroying
+  HOLD_DESTROYS=true APPLY=force GITHUB_ACTOR=operator APPLY_OPERATORS=operator \
+    EVENT_NAME=workflow_dispatch run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+}
+
+@test "the hold reads the saved plan, so a clean summary line cannot hide a destroy" {
+  merged
+  export PLAN_ACTIONS='["delete"]' PLAN_SUMMARY='Plan: 0 to add, 0 to change, 0 to destroy.'
+  HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "the hold counts a forget, which is what a replacement with destroy = false plans" {
+  merged
+  export PLAN_ACTIONS='["forget","create"]' PLAN_SUMMARY='Plan: 1 to add, 0 to change, 0 to destroy, 1 to forget.'
+  HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "the hold fails closed on a plan it cannot read back" {
+  merged
+  SHOW_EXIT=1 HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'its plan could not be read' "${WORK_DIR}/comment.md"
+}
+
+@test "a summary line that reads like a destroy does not hold a plan that destroys nothing" {
+  merged
+  export PLAN_SUMMARY='Plan: 0 to add, 0 to change, 2 to destroy.'
+  HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "the comment's row shows what a plan imports and forgets" {
+  export PLAN_SUMMARY='Plan: 1 to import, 0 to add, 0 to change, 0 to destroy, 1 to forget.'
+  PR_NUMBER=42 EVENT_NAME=pull_request run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  grep -q 'Plan: 1 to import, 0 to add, 0 to change, 0 to destroy, 1 to forget' "${WORK_DIR}/comment.md"
+}
+
+@test "a plan that destroys nothing is not held" {
+  merged
+  HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "the hold is off by default, and nothing reads the plan back" {
+  merged
+  destroying
+  APPLY_ON_MERGE=without-approval EVENT_NAME=push run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  refute grep -q 'terragrunt show' "$STUB_LOG"
+}
+
+@test "the hold cannot be combined with a rolling apply, whose unit plans it would never see" {
+  ROLLING='* module.node' HOLD_DESTROYS=true run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"terragrunt-hold-destroys cannot check"* ]]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+}
+
+@test "the hold reaches the plan and the apply, and force switches it off" {
+  merged
+  HOLD_DESTROYS=true APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  grep -q '^plan TG_HOLD_DESTROYS=true$' "${STUB_LOG}.env"
+  grep -q '^apply TG_HOLD_DESTROYS=true$' "${STUB_LOG}.env"
+  : >"${STUB_LOG}.env"
+  HOLD_DESTROYS=true APPLY=force GITHUB_ACTOR=operator APPLY_OPERATORS=operator \
+    EVENT_NAME=workflow_dispatch run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  grep -q '^plan TG_HOLD_DESTROYS=false$' "${STUB_LOG}.env"
+  grep -q '^apply TG_HOLD_DESTROYS=false$' "${STUB_LOG}.env"
+}
+
+@test "terragrunt-stacks that is only whitespace fails, because force would then apply every stack" {
+  NAMED_STACKS='  ' APPLY=force GITHUB_ACTOR=operator APPLY_OPERATORS=operator \
+    EVENT_NAME=workflow_dispatch run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"terragrunt-stacks holds only whitespace"* ]]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+}
+
+web_stack() {
+  mkdir -p terraform/aws/prod/web
+  touch terraform/aws/prod/web/terragrunt.hcl
+}
+
+@test "named stacks run instead of what the scope would find" {
+  web_stack
+  NAMED_STACKS='terraform/aws/prod/web' run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value stacks)" = "1" ]
+  grep -q 'terragrunt plan.*cwd=web' "$STUB_LOG"
+  refute grep -q 'cwd=api' "$STUB_LOG"
+}
+
+@test "named stacks split on spaces and newlines, and a repeat runs once" {
+  web_stack
+  NAMED_STACKS=$'terraform/aws/prod/web terraform/aws/prod/api\nterraform/aws/prod/web\n' \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value stacks)" = "2" ]
+}
+
+@test "a named path that is not a stack is refused before anything is planned" {
+  NAMED_STACKS='terraform/aws/prod/gone' run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"'terraform/aws/prod/gone', which is not a stack this pipeline runs"* ]]
+  refute grep -q '^terragrunt ' "$STUB_LOG"
+}
+
+@test "a named stack the exclude list keeps out is refused, so a manual run cannot reach it" {
+  EXCLUDE_SEGMENTS='modules terraform/aws' NAMED_STACKS='terraform/aws/prod/api' \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q '^terragrunt ' "$STUB_LOG"
+}
+
+@test "a named path is matched exactly, so a glob or a parent directory names nothing" {
+  NAMED_STACKS='terraform/aws/prod/*' run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  NAMED_STACKS='terraform/aws' run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q '^terragrunt ' "$STUB_LOG"
+}
+
+@test "empty named stacks leave the scope in charge" {
+  NAMED_STACKS='' run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value stacks)" = "1" ]
+}
+
+@test "named stacks that are only newlines fail like any other whitespace" {
+  NAMED_STACKS=$' \n ' run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+}
+
+# The stub's saved plan creates one resource, `Plan: 1 to add, 0 to change, 0 to destroy`, unless
+# PLAN_ACTIONS says otherwise.
+pin() { printf '%s\n' "$@" >terraform/aws/prod/api/plan.pin; }
+
+@test "a pin that matches its plan says so, and the merge applies the plan it was checked against" {
+  merged
+  pin '# what this change does' '' 'Plan: 1 to add, 0 to change, 0 to destroy.'
+  PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -qF '| `aws/prod/api` | ✅ matches | `Plan: 1 to add, 0 to change, 0 to destroy` |' "${WORK_DIR}/comment.md"
+  grep -q 'Plan pins' "$GITHUB_STEP_SUMMARY"
+  # Without the hold too, an apply that would have to plan again refuses.
+  grep -q '^apply TG_HOLD_DESTROYS=true$' "${STUB_LOG}.env"
+}
+
+@test "a pin is compared by its counts, so a 0 written out matches one tofu leaves off" {
+  merged
+  pin 'Plan: 0 to import, 1 to add, 0 to change, 0 to destroy, 0 to forget'
+  PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+}
+
+@test "a plan that differs from its pin fails a pull request's check and shows both lines" {
+  pin 'Plan: 0 to add, 0 to change, 1 to destroy.'
+  PLAN_PIN=plan.pin APPLY_ON_MERGE=without-approval PR_NUMBER=42 EVENT_NAME=pull_request \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  grep -qF '| `aws/prod/api` | ❌ differs | plan `Plan: 1 to add, 0 to change, 0 to destroy`<br>pin `Plan: 0 to add, 0 to change, 1 to destroy.` |' "${WORK_DIR}/comment.md"
+  grep -q 'Held: the plan differs from its pin in aws/prod/api' "${WORK_DIR}/comment.md"
+  grep -q '"conclusion": "failure"' "$STUB_LOG"
+}
+
+@test "a merge whose plan differs from its pin applies nothing and fails, as a step whose undo already ran would" {
+  merged
+  pin 'Plan: 0 to add, 0 to change, 1 to destroy.'
+  PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  [[ "$output" == *"the plan differs from its pin in aws/prod/api"* ]]
+}
+
+@test "a clean plan whose pin promised a destroy fails, rather than reading as nothing to apply" {
+  merged
+  pin 'Plan: 0 to add, 0 to change, 1 to destroy.'
+  PLAN_EXIT=0 PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  grep -q '"conclusion": "failure"' "$STUB_LOG"
+  grep -qF 'plan `No changes`' "${WORK_DIR}/comment.md"
+}
+
+@test "a pinned plan that matches is past the hold, destroys and all" {
+  merged
+  destroying
+  pin 'Plan: 1 to add, 0 to change, 1 to destroy.'
+  PLAN_PIN=plan.pin HOLD_DESTROYS=true SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q '^apply TG_HOLD_DESTROYS=true$' "${STUB_LOG}.env"
+}
+
+@test "a pin counts for nothing on a stack the change reached only through a shared file" {
+  pin 'Plan: 0 to add, 0 to change, 1 to destroy.'
+  printf 'terraform/root.hcl\n' >changed.txt
+  PLAN_PIN=plan.pin PR_NUMBER=42 EVENT_NAME=pull_request run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value stacks)" = "1" ]
+  refute grep -q 'Plan pins' "${WORK_DIR}/comment.md"
+  refute grep -q 'terragrunt show' "$STUB_LOG"
+}
+
+@test "a scheduled run holds no stack to its pin" {
+  pin 'No changes.'
+  PLAN_PIN=plan.pin SCOPE=auto EVENT_NAME=schedule run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  refute grep -q 'Plan pins' "$GITHUB_STEP_SUMMARY"
+}
+
+@test "a plan that cannot be read back differs from any pin, so nothing applies" {
+  merged
+  pin 'Plan: 1 to add, 0 to change, 0 to destroy.'
+  SHOW_EXIT=1 PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'plan _could not be read_' "${WORK_DIR}/comment.md"
+}
+
+@test "a pin with no summary in it, or a line that is not one, matches nothing" {
+  merged
+  pin '# a comment and nothing else'
+  PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  grep -q 'pin _no summary in plan.pin_' "${WORK_DIR}/comment.md"
+  pin 'Plan: 1 to add | rm -rf `x`'
+  PLAN_PIN=plan.pin SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push \
+    run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -qF "pin \`Plan: 1 to add / rm -rf 'x'\`" "${WORK_DIR}/comment.md"
+}
+
+@test "force goes past a pin, and the summary still shows what differed" {
+  pin 'No changes.'
+  PLAN_PIN=plan.pin NAMED_STACKS=terraform/aws/prod/api APPLY=force GITHUB_ACTOR=operator \
+    APPLY_OPERATORS=operator EVENT_NAME=workflow_dispatch run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q '❌ differs' "$GITHUB_STEP_SUMMARY"
+  grep -q 'goes past a plan that differs from its pin' "$GITHUB_STEP_SUMMARY"
+  [[ "$output" == *"terragrunt-apply: force goes past it"* ]]
+}
+
+@test "the pin is off by default, and nothing reads the plan back for it" {
+  merged
+  pin 'No changes.'
+  SCOPE=direct APPLY_ON_MERGE=without-approval EVENT_NAME=push run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  refute grep -q 'terragrunt show' "$STUB_LOG"
+  refute grep -q 'Plan pins' "${WORK_DIR}/comment.md"
+  grep -q '^apply TG_HOLD_DESTROYS=false$' "${STUB_LOG}.env"
+}
+
+@test "a pin named by a path rather than a file name is refused before anything is planned" {
+  PLAN_PIN=../plan.pin run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"terragrunt-plan-pin must be a file name"* ]]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+}
+
+@test "a pin cannot be combined with a rolling apply, whose unit plans it would never see" {
+  ROLLING='* module.node' PLAN_PIN=plan.pin run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"terragrunt-plan-pin cannot check"* ]]
+  refute grep -q 'terragrunt plan' "$STUB_LOG"
+}
+
+# The comment body goes to the API in a file (`--data-binary @file`), so this curl also logs
+# what it sends.
+stub_curl_logging_bodies() {
+  stub_script curl <<'STUBEOF'
+for arg in "$@"; do
+  case "$arg" in @*) cat "${arg#@}" >>"${STUB_LOG}.bodies" ;; esac
+done
+printf 'curl %s\n' "$*" >>"${STUB_LOG}"
+case "$*" in
+  *"/reviews?"*)
+    case "$*" in *"page=1"*) printf '%s' "$APPROVERS" ;; *) printf '[]' ;; esac ;;
+  *"/pulls/"*) printf '%s' '{"user":{"login":"author"}}' ;;
+  *"/check-runs"*) printf '{"id":1}' ;;
+  *"/comments"*) printf '%s' "${EXISTING_COMMENTS:-[]}" ;;
+  *) printf '{}' ;;
+esac
+STUBEOF
+}
+
+@test "a custom check name keeps its own sticky comment, so runs that split one estate do not overwrite each other" {
+  stub_curl_logging_bodies
+  CHECK_NAME='Terragrunt apply (acc)' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  grep -q '<!-- tremvok:terragrunt-apply-acc -->' "${STUB_LOG}.bodies"
+}
+
+@test "a check name that does not start with terragrunt is prefixed, so it cannot take another target's comment" {
+  stub_curl_logging_bodies
+  CHECK_NAME='Infra: prod' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  grep -q '<!-- tremvok:terragrunt-infra-prod -->' "${STUB_LOG}.bodies"
+}
+
+@test "the default check name keeps the comment key it always had" {
+  stub_curl_logging_bodies
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  grep -q '<!-- tremvok:terragrunt -->' "${STUB_LOG}.bodies"
+}
+
+@test "a check name with no alphanumerics gets a key of its own, not a bare terragrunt-" {
+  stub_curl_logging_bodies
+  CHECK_NAME='---' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  refute grep -q '<!-- tremvok:terragrunt- -->' "${STUB_LOG}.bodies"
+  grep -Eq '<!-- tremvok:terragrunt-[0-9]+ -->' "${STUB_LOG}.bodies"
+}
+
+@test "a check name of just Terragrunt does not take the default run's comment" {
+  stub_curl_logging_bodies
+  CHECK_NAME='Terragrunt' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  refute grep -q '<!-- tremvok:terragrunt -->' "${STUB_LOG}.bodies"
+  grep -q '<!-- tremvok:terragrunt-name -->' "${STUB_LOG}.bodies"
+}
+
+# ── a dispatched leg, authorised by the run that dispatched it ──────────────────────────────
+# The leg is a workflow_dispatch; everything that authorises it is read from the parent run,
+# stubbed here as PARENT_RUN. Its defaults describe a run the leg accepts; each test breaks one.
+
+# parent_run <event> [field=json ...] — a run of the caller workflow, in progress, from main.
+parent_run() {
+  local event="$1"; shift
+  local branch=main
+  [[ "$event" == "pull_request_review" ]] && branch=feature
+  PARENT_RUN="$(jq -cn --arg e "$event" --arg b "$branch" '{
+    repository: {full_name: "MagmaMoose/infra"},
+    path: ".github/workflows/terragrunt.yml",
+    status: "in_progress", event: $e, head_branch: $b, head_sha: "abc123",
+    run_started_at: "2026-08-18T10:00:10Z", display_title: "Terragrunt legs",
+    pull_requests: [{number: 42}],
+    actor: {login: "bot"}, triggering_actor: {login: "operator"}
+  }')"
+  local kv
+  for kv in "$@"; do
+    PARENT_RUN="$(jq -c --argjson v "${kv#*=}" ".${kv%%=*} = \$v" <<<"$PARENT_RUN")"
+  done
+  export PARENT_RUN
+}
+
+leg() {
+  export EVENT_NAME=workflow_dispatch AUTHORISED_BY_RUN=99 \
+    AUTHORISING_WORKFLOW=terragrunt.yml DEFAULT_BRANCH=main GITHUB_ACTOR=github-actions
+}
+
+approved_this_commit() {
+  export APPROVERS='[{"user":{"login":"reviewer"},"state":"APPROVED","commit_id":"abc123","submitted_at":"2026-08-18T10:00:00Z"}]'
+}
+
+@test "dispatched leg: a review run of the same pull request and commit applies, and reads the run rather than its inputs" {
+  leg; parent_run pull_request_review; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  [ "$(output_value approvers)" = "@reviewer" ]
+  grep -q '/actions/runs/99' "$STUB_LOG"
+  grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "dispatched leg: a review run applies only on an approval given for this commit" {
+  leg; parent_run pull_request_review; approved
+  export APPROVERS='[{"user":{"login":"reviewer"},"state":"APPROVED","commit_id":"old999","submitted_at":"2026-08-18T10:00:00Z"}]'
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'no independent approval given for abc123' "${WORK_DIR}/comment.md"
+}
+
+@test "dispatched leg: a push run of a merged, approved pull request applies" {
+  leg; parent_run push; approved; merged
+  APPLY_ON_MERGE=true run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q '/commits/abc123/pulls' "$STUB_LOG"
+  grep -q '/pulls/123/reviews' "$STUB_LOG"
+}
+
+@test "dispatched leg: force applies when the run was started by an operator, whoever the leg's own actor is" {
+  leg; parent_run workflow_dispatch
+  APPLY=force APPLY_OPERATORS=operator run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q "applied by hand by @operator through run 99" "$STUB_LOG"
+}
+
+@test "dispatched leg: force plans only when the run was started by somebody not in terragrunt-apply-operators" {
+  leg; parent_run workflow_dispatch 'triggering_actor={"login":"mallory"}'
+  APPLY=force APPLY_OPERATORS=operator GITHUB_ACTOR=operator run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  [[ "$output" == *"started by @mallory, who is not in terragrunt-apply-operators"* ]]
+}
+
+@test "dispatched leg: force replayed against another commit plans only, so an operator's run id is not a licence" {
+  leg; parent_run workflow_dispatch 'head_sha="def456"'
+  APPLY=force APPLY_OPERATORS=operator run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  [[ "$output" == *"started for def456, and this leg checked out abc123"* ]]
+}
+
+@test "dispatched leg: force for a pull request applies only when the run's title names that pull request" {
+  leg; parent_run workflow_dispatch 'display_title="Terragrunt legs (workflow_dispatch, pull request 7)"'
+  PR_NUMBER=42 APPLY=force APPLY_OPERATORS=operator run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"was not started for pull request #42"* ]]
+  parent_run workflow_dispatch 'display_title="Terragrunt legs (workflow_dispatch, pull request 42)"'
+  PR_NUMBER=42 APPLY=force APPLY_OPERATORS=operator run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "true" ]
+}
+
+@test "dispatched leg: force is authorised only by a manual dispatch, not by a review or push run" {
+  leg; parent_run pull_request_review
+  PR_NUMBER=42 APPLY=force APPLY_OPERATORS=operator run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"only authorised by a manual dispatch"* ]]
+}
+
+@test "dispatched leg: an approval given before the run started is not spent by that run" {
+  leg; parent_run pull_request_review
+  export APPROVERS='[{"user":{"login":"reviewer"},"state":"APPROVED","commit_id":"abc123","submitted_at":"2026-08-17T10:00:00Z"}]'
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "dispatched leg: a review run that names no start time authorises nothing" {
+  leg; parent_run pull_request_review 'run_started_at=null'; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"names no start time"* ]]
+}
+
+@test "dispatched leg: the commit compared is the one on disk, the pull request head under a merge checkout, not HEAD_SHA" {
+  leg; parent_run pull_request_review; approved_this_commit
+  git init -q . && git config user.email t@example.com && git config user.name t
+  git add -A && git commit -qm base
+  git checkout -qb pr && echo x >pr.txt && git add pr.txt && git commit -qm pr
+  head_sha="$(git rev-parse HEAD)"
+  git checkout -q - && echo y >main.txt && git add main.txt && git commit -qm main
+  main_sha="$(git rev-parse HEAD)"
+  git merge -q --no-ff --no-edit pr
+  parent_run pull_request_review "head_sha=\"${head_sha}\""
+  export APPROVERS="[{\"user\":{\"login\":\"reviewer\"},\"state\":\"APPROVED\",\"commit_id\":\"${head_sha}\",\"submitted_at\":\"2026-08-18T10:00:00Z\"}]"
+  HEAD_SHA="$main_sha" PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "true" ]
+  grep -q "$head_sha" "$STUB_LOG"
+}
+
+@test "dispatched leg: a run id that is not digits, or a workflow that is not a path, authorises nothing" {
+  leg; parent_run pull_request_review; approved_this_commit
+  AUTHORISED_BY_RUN='99/../x' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"must be a run id, digits only"* ]]
+  AUTHORISING_WORKFLOW='../x.yml' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"is not a workflow path"* ]]
+  AUTHORISING_WORKFLOW='' PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [[ "$output" == *"needs terragrunt-authorising-workflow"* ]]
+}
+
+@test "dispatched leg: a push run for another commit authorises nothing" {
+  leg; parent_run push 'head_sha="def456"'; approved; merged
+  APPLY_ON_MERGE=true run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"started for def456"* ]]
+}
+
+@test "dispatched leg: a completed run authorises nothing" {
+  leg; parent_run pull_request_review 'status="completed"'; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"run 99 is completed, not in progress"* ]]
+  grep -q 'Not applied: run 99 is completed' "${WORK_DIR}/comment.md"
+}
+
+@test "dispatched leg: a run of another repository authorises nothing" {
+  leg; parent_run pull_request_review 'repository={"full_name":"Someone/else"}'; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"not a run of this repository"* ]]
+}
+
+@test "dispatched leg: a run of another workflow authorises nothing" {
+  leg; parent_run pull_request_review 'path=".github/workflows/other.yml"'; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"is a run of .github/workflows/other.yml, not of .github/workflows/terragrunt.yml"* ]]
+}
+
+@test "dispatched leg: a run of a copy of the workflow that differs from the default branch's authorises nothing" {
+  leg; parent_run pull_request_review; approved_this_commit
+  RUN_BLOB=edited PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"differs from main's"* ]]
+}
+
+@test "dispatched leg: a push run to a branch other than the default authorises nothing" {
+  leg; parent_run push 'head_branch="feature"'; approved; merged
+  APPLY_ON_MERGE=true run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"push to feature, not to main"* ]]
+}
+
+@test "dispatched leg: a run started for another commit authorises nothing" {
+  leg; parent_run pull_request_review 'head_sha="def456"'; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"started for def456"* ]]
+}
+
+@test "dispatched leg: a review run of another pull request authorises nothing" {
+  leg; parent_run pull_request_review 'pull_requests=[{"number":7}]'; approved_this_commit
+  PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "false" ]
+  [[ "$output" == *"another pull request than #42"* ]]
+}
+
+@test "dispatched leg: a run that cannot be read plans only, and says so on the check" {
+  leg; parent_run pull_request_review; approved_this_commit
+  PARENT_RUN_EXIT=22 PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+  grep -q 'the dispatching run did not authorise it' "$STUB_LOG"
+}
+
+@test "dispatched leg: no run id behaves as before, so a standing approval does not apply a dispatch" {
+  approved_this_commit
+  EVENT_NAME=workflow_dispatch PR_NUMBER=42 run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$status" -eq 0 ]
+  [ "$(output_value applied)" = "false" ]
+  refute grep -q '/actions/runs/' "$STUB_LOG"
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "dispatched leg: a run id on any other event is ignored, never read" {
+  approved
+  AUTHORISED_BY_RUN=99 AUTHORISING_WORKFLOW=terragrunt.yml PR_NUMBER=42 \
+    EVENT_NAME=pull_request_review REVIEW_STATE=approved run bash "${SCRIPTS}/deploy-terragrunt.sh"
+  [ "$(output_value applied)" = "true" ]
+  refute grep -q '/actions/runs/' "$STUB_LOG"
 }

@@ -82,6 +82,7 @@ SHARED_INPUTS_ONLY = {"github-pages"}
         "azure-functions-zip",
         "azure-apim-policy",
         "gitops-pr",
+        "kubernetes-preview",
     ],
 )
 def test_every_target_owns_at_least_one_input(target):
@@ -125,6 +126,9 @@ def test_target_specific_inputs_are_named_for_their_target():
         "azure-apim-policy": ("apim-", "azure-", "artifact-"),
         # `gitops-` is shorter than the target value, as `s3-` and `lambda-` are.
         "gitops-pr": ("gitops-",),
+        # `k8s-preview-`, shorter than the target value, and never `preview-`: every target
+        # has a preview mode.
+        "kubernetes-preview": ("k8s-preview-",),
     }
     data = json.loads(MAP.read_text())["inputs"]
     wrong = []

@@ -9,7 +9,8 @@
     "cloudflare-workers",
     "azure-functions-zip",
     "azure-apim-policy",
-    "gitops-pr"
+    "gitops-pr",
+    "kubernetes-preview"
   ],
   "inputs": {
     "mode": {
@@ -23,7 +24,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "auto"
     },
@@ -38,7 +40,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -53,7 +56,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "."
     },
@@ -68,7 +72,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "true"
     },
@@ -83,7 +88,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "false"
     },
@@ -323,6 +329,12 @@
       ],
       "default": "auto"
     },
+    "terragrunt-stacks": {
+      "targets": [
+        "terragrunt"
+      ],
+      "default": ""
+    },
     "terragrunt-pull-request": {
       "targets": [
         "terragrunt"
@@ -342,6 +354,30 @@
       "default": "false"
     },
     "terragrunt-apply-operators": {
+      "targets": [
+        "terragrunt"
+      ],
+      "default": ""
+    },
+    "terragrunt-authorised-by-run": {
+      "targets": [
+        "terragrunt"
+      ],
+      "default": ""
+    },
+    "terragrunt-authorising-workflow": {
+      "targets": [
+        "terragrunt"
+      ],
+      "default": ""
+    },
+    "terragrunt-hold-destroys": {
+      "targets": [
+        "terragrunt"
+      ],
+      "default": "false"
+    },
+    "terragrunt-plan-pin": {
       "targets": [
         "terragrunt"
       ],
@@ -845,6 +881,36 @@
       ],
       "default": ""
     },
+    "k8s-preview-label": {
+      "targets": [
+        "kubernetes-preview"
+      ],
+      "default": "nievah/preview"
+    },
+    "k8s-preview-kustomization": {
+      "targets": [
+        "kubernetes-preview"
+      ],
+      "default": ""
+    },
+    "k8s-preview-url": {
+      "targets": [
+        "kubernetes-preview"
+      ],
+      "default": ""
+    },
+    "k8s-preview-timeout": {
+      "targets": [
+        "kubernetes-preview"
+      ],
+      "default": "900"
+    },
+    "k8s-preview-interval": {
+      "targets": [
+        "kubernetes-preview"
+      ],
+      "default": "10"
+    },
     "verify-url": {
       "targets": [
         "github-pages",
@@ -856,7 +922,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -871,7 +938,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -886,7 +954,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -901,7 +970,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "GET"
     },
@@ -916,7 +986,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "200"
     },
@@ -931,7 +1002,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "6"
     },
@@ -946,7 +1018,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "10"
     },
@@ -961,7 +1034,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "always"
     },
@@ -976,7 +1050,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "auto"
     },
@@ -991,7 +1066,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -1006,7 +1082,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -1021,7 +1098,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": ""
     },
@@ -1036,7 +1114,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "tremvok"
     },
@@ -1051,7 +1130,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "${{ github.token }}"
     },
@@ -1066,7 +1146,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "false"
     },
@@ -1081,7 +1162,8 @@
         "cloudflare-workers",
         "azure-functions-zip",
         "azure-apim-policy",
-        "gitops-pr"
+        "gitops-pr",
+        "kubernetes-preview"
       ],
       "default": "false"
     }

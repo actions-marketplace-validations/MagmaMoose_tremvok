@@ -25,12 +25,41 @@ GitHub Actions runner
                                           └─► Slack / Teams
 ```
 
-## One action, ten targets
+## Where Tremvok sits, and what it leaves to others
+
+Tremvok is the counterpart to [Diatreme](integrations/diatreme.md). Diatreme answers "what
+version, and is it released?". Tremvok answers "get that live, prove it, and tell everyone."
+
+```mermaid
+flowchart LR
+  A[push or merge] --> B[release.yml: Diatreme]
+  B -->|version, tag, release, promoted image| C[deploy.yml: Tremvok]
+  C -->|target| D[the destination]
+  D -->|status and header, or a second check-mode run| E[verify it went live]
+  D -->|pull-request comment, Slack, Teams, history| F[people]
+```
+
+**It doesn't build your app.** The build is legitimately per-product. One repository stages a
+static site with a Python script, another bakes an API base URL into a Vite bundle, a third
+vendors a core package. The [standard](https://github.com/MagmaMoose/standard) repository
+already draws that line. Tremvok picks up after `npm run build` and owns everything from there.
+The docs targets are the exception: they run the MkDocs build themselves.
+
+**It doesn't cut versions or releases.** That's Diatreme.
+
+**It doesn't reconcile GitOps.** Where a cluster-side reconciler deploys a service, Tremvok's
+job is to propose the change to Git (`target: gitops-pr`), report and verify, not to apply.
+`kubernetes-preview` follows the same rule: the cluster builds the preview, and Tremvok reports
+it.
+
+How it fits with every other Magma Moose tool is in [Integrations](integrations/index.md).
+
+## One action, eleven targets
 
 `target` selects the adapter; everything before and after it is shared. The parts that are
 not target-specific, resolving the mode from the event, the honest skip, verification, the
 outcome, the three notification sinks, are written once and every target gets them, which
-is the argument for one action rather than ten.
+is the argument for one action rather than eleven.
 
 The cost of a target enum is that a caller can pass an input belonging to a different
 target. Silently ignoring it is what would make the Marketplace listing dishonest, so

@@ -1,0 +1,41 @@
+name: Preview
+
+# A fresh preview of each pull request labelled nievah/preview, built by the cluster: Flux
+# Operator's ResourceSetInputProvider (type GitHubPullRequest, `filter.labels: [nievah/preview]`,
+# no limit) and a ResourceSet that makes a namespace, a GitRepository pinned to the head SHA and a
+# Kustomization per pull request. This workflow applies nothing. It waits for that Kustomization
+# to be Ready at the head SHA, then opens a GitHub deployment with the preview's URL, and the
+# end-to-end workflow runs on its `deployment_status`. Closing or unlabelling marks it inactive.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled, closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# One run per pull request at a time; a newer push supersedes the wait for an older head.
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    # A runner in the cluster that may `get` Kustomizations in the previews namespace.
+    runs-on: ${{ vars.PREVIEW_RUNNER || 'previews' }}
+    steps:
+      - uses: actions/create-github-app-token@v2  # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        id: app
+        with:
+          app-id: ${{ vars.DEPLOY_APP_ID }}
+          private-key: ${{ secrets.DEPLOY_APP_PRIVATE_KEY }}
+      - uses: MagmaMoose/tremvok@v2  # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          target: kubernetes-preview
+          # An App token: a deployment status written with GITHUB_TOKEN starts no workflow.
+          auth-token: ${{ steps.app.outputs.token }}
+          k8s-preview-url: https://pr-{number}.{repo}.preview.example.com
+          # Defaults shown:
+          # k8s-preview-label: nievah/preview
+          # k8s-preview-kustomization: previews/pv-{repo}-{number}
+          # k8s-preview-timeout: '900'

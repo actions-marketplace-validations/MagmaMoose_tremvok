@@ -48,7 +48,7 @@ repo, it is wrong.
   CLI has been observed lying), refuses a package whose `functions.metadata` is not at the
   root, and previews to a slot when one is configured.
 - **`target: azure-apim-policy`**: publish policy documents to an existing API Management
-  API over OIDC — `api.xml` to the API scope, one file per operation. Reads the current set
+  API over OIDC: `api.xml` to the API scope, one file per operation. Reads the current set
   first, and if any document is refused by the gateway it puts every replaced scope back and
   names the cause. Refuses a document named after an operation the API does not have.
 - **`target: gitops-pr`**: deploy a released image through the kustomize overlays a GitOps
@@ -61,6 +61,11 @@ repo, it is wrong.
   take a label holds it; one that takes it later loses the label again and is told which pull
   request holds it, so a controller with `filter.limit: 1` never switches environments
   silently. Deploys nothing itself.
+- **`target: kubernetes-preview`**: wait for the Flux Kustomization a labelled pull request's
+  preview runs in to be Ready at the head commit, then report it as a GitHub deployment with
+  its URL, so an end-to-end suite can run on `deployment_status`.
+- **Suite promotion** (`gitops-pr`, `gitops-suite-images`): one promotion pull request that
+  moves several independently tagged images in one overlay, kept on a stable branch.
 - **Post-deploy verification**, **notifications** (sticky pull-request comment, Slack,
   Teams), and the **deployment-record API**.
 
@@ -99,6 +104,11 @@ README, a roadmap and a repository description that each described a different p
   per-run URL a Workers preview produces (the `url` output) reaches the comment, the webhooks
   and the deployment record, but nothing curls it. Feeding that output into the verify step is
   what's missing.
+- **Promote only after the rollout is verified, and revert on failure**
+  ([#90](https://github.com/MagmaMoose/tremvok/issues/90), open). For `gitops-pr`, opening the
+  next environment's deploy PR only once the previous rollout is verified, and reverting when it
+  fails. Nievah's change-tests design expects this to use Flagger's canary analysis; nothing in
+  Tremvok uses Flagger today.
 
 ## Not planned
 

@@ -1,50 +1,95 @@
 # Tremvok
 
-<!-- sources: action.yml, README.md -->
+<!-- sources: action.yml, README.md, scripts/verify-live.sh, scripts/notify-pr-body.sh -->
 
-One GitHub Action for the whole deploy side. It's the counterpart to
-[Diatreme](https://github.com/MagmaMoose/diatreme).
+Your deploy step says it worked, and the site is still serving last week's build. Or every
+repository has its own hand-rolled `deploy.yml`, each with its own stored cloud key and its own
+way of failing quietly. Tremvok is one GitHub Action that takes a built artifact, deploys it,
+checks that it's actually live, and tells people.
 
-Diatreme answers *"what version, and is it released?"*. Tremvok answers *"get that live,
-prove it, and tell everyone."*
+## Who it's for
 
-```mermaid
-flowchart LR
-  A[push / merge] --> B[release.yml → Diatreme]
-  B -->|version · tag · release · promoted image| C[deploy.yml → Tremvok]
-  C -->|target| D[github-pages · s3-cloudfront · lambda-zip · terragrunt · ansible · cloudflare-workers · gitops-pr]
-  D -->|curl 200 + header · a second check-mode run| E[verify it actually went live]
-  D -->|PR comment · Slack · Teams · history| F[humans]
+Use Tremvok when you deploy from GitHub Actions and want the same deploy step in every
+repository: a docs site, a static site, a Cloudflare Worker, a Lambda or Azure Function, a
+Terragrunt estate, an Ansible fleet, or a container image moved through GitOps overlays. You
+pick a **target** (the kind of destination) and pass that target's inputs. Cloud sign-in uses
+the run's own OIDC token, so the repository stores no cloud key.
+
+It doesn't build your app, cut versions or releases, or apply anything to a Kubernetes cluster.
+Your build stays in your workflow, [Diatreme](integrations/diatreme.md) releases, and a GitOps
+controller applies what Tremvok proposes.
+
+## A 60-second example
+
+A static site, deployed to S3 and CloudFront on every push to `main`, with a preview for every
+pull request:
+
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write        # assume the deploy role; no key is stored anywhere
+  pull-requests: write   # the sticky preview comment
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: npm ci && npm run build
+
+      - uses: MagmaMoose/tremvok@v2
+        with:
+          target: s3-cloudfront
+          artifact-path: dist
+          s3-bucket: ${{ vars.SITE_BUCKET }}
+          cloudfront-distribution-id: ${{ vars.CLOUDFRONT_DISTRIBUTION }}
+          cloudfront-site-url: https://example.com
+          aws-role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+          verify-url: https://example.com
 ```
 
-Pick a target, pass that target's inputs. An input belonging to a different target is a hard
-error naming both, raised before the checkout. That's what keeps one listing able to
-describe ten jobs honestly.
+On a pull request the run uploads the build under `previews/pr-<number>/` in the bucket, and
+posts one comment on the pull request that it updates on every push. The comment's Markdown
+source looks like this:
 
-## Start here
+```text
+### Tremvok — preview `s3-cloudfront` to `preview`
 
-- **[Setup](setup.md)**: the workflow for each target, the IAM role, and the secrets. Start
-  here to add a `deploy.yml` to a repository.
-- **[Action reference](action-reference.md)**: every input and output, which target each one
-  applies to, and the permissions each target needs. Generated from `action.yml`.
-- **[Migrating to v2](migration.md)**: if you are on `@v1` or on the `deploy/` entry point.
-- **[Architecture](architecture.md)**: how the pieces fit, and the specific production failure
-  each guard exists to prevent.
-- **[API reference](api.md)**: the deployment-record service: endpoints, the OIDC model, the
-  storage schema.
-- **[Infrastructure](https://github.com/MagmaMoose/tremvok/blob/main/terraform/README.md)**:
-  the free-tier accounting, the cost ceiling, and what a LocalStack run does not prove.
+| | |
+|:--|:--|
+| Status | `success` |
+| URL | https://example.com/previews/pr-42/ |
+| Verified | `true` |
+| Commit | `3f9c2a1b7d4e` |
 
-## What Tremvok is not
+[Workflow run](https://github.com/<owner>/<repo>/actions/runs/<run-id>)
+```
 
-**It does not build your app.** The build is legitimately per-product. One repository stages a
-static site with a Python script, another bakes an API base URL into a Vite bundle, a third
-vendors a core package. The [standard](https://github.com/MagmaMoose/standard) repository
-already draws that line. Tremvok picks up *after* `npm run build` and owns everything from
-there.
+On a push to `main` the same step syncs the site, invalidates CloudFront, and then requests
+`verify-url` up to six times, ten seconds apart, until it answers `200`. If it never does, the
+run fails, even though the upload succeeded. That check is the point: a deploy platform reports
+success when it accepts an artifact, not when your site serves it.
 
-**It does not cut versions or releases.** That is Diatreme.
+An input that belongs to a different target (say `ansible-playbook` here) fails the run before
+anything happens, naming the input and the target.
 
-**It does not reconcile GitOps.** Where a service is deployed by a cluster-side reconciler,
-Tremvok's job is to propose the change to Git (`target: gitops-pr`), report and verify, not to
-apply.
+## Where to go next
+
+- [Quickstart](getting-started/quickstart.md): the example above, step by step, with the IAM
+  role it needs.
+- [Set Tremvok up](setup.md): one guide per target. The most used are
+  [publishing a docs site](guides/cloudflare-docs.md),
+  [Terragrunt from pull requests](guides/terragrunt.md) and
+  [promoting a release through GitOps overlays](guides/gitops-pr.md).
+- [Action reference](action-reference.md): every input and output, and the permissions each
+  target needs.
+- [How Tremvok fits with the other Magma Moose tools](integrations/index.md).
+- [Architecture](architecture.md): why it's built this way, and the failure each guard
+  prevents. New words are in the [Glossary](glossary.md).

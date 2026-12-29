@@ -15,7 +15,8 @@ setup() {
 printf 'terragrunt %s\n' "$*" >>"${STUB_LOG}"
 case "$1" in
   init) printf 'Initializing...\n'; exit "${INIT_EXIT:-0}" ;;
-  plan) printf 'Plan: 1 to add, 0 to change, 0 to destroy.\n'; exit "${PLAN_EXIT:-2}" ;;
+  plan) printf '%s\n' "${PLAN_SUMMARY:-Plan: 1 to add, 0 to change, 0 to destroy.}"; exit "${PLAN_EXIT:-2}" ;;
+  show) printf '%s\n' "${SHOW_JSON:-}"; exit "${SHOW_EXIT:-0}" ;;
   apply)
     # APPLY_STALE makes the FIRST apply reject the saved plan the way tofu rejects one whose
     # state moved underneath it, and the second (post-re-plan) apply succeed.
@@ -259,4 +260,148 @@ STUBEOF
   [[ "$output" == *"gone stale"* ]]
   grep -q -- 'terragrunt plan .*-lock-timeout=5m' "$STUB_LOG"
   refute grep -q -- '-lock=false' "$STUB_LOG"
+}
+
+@test "under the hold, a stale saved plan that still has changes is refused, whatever they are" {
+  printf 'saved-plan\n' >out/plan.tfplan
+  TG_HOLD_DESTROYS=true APPLY_STALE=1 run bash "${SCRIPTS}/terragrunt-run.sh" apply stack out
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"plans changes nobody checked"* ]]
+  [ "$(cat out/status)" = "failed" ]
+  [ "$(grep -c 'terragrunt apply' "$STUB_LOG")" -eq 1 ]
+}
+
+@test "under the hold, a stale saved plan with nothing left to do passes" {
+  printf 'saved-plan\n' >out/plan.tfplan
+  PLAN_EXIT=0 TG_HOLD_DESTROYS=true APPLY_STALE=1 run bash "${SCRIPTS}/terragrunt-run.sh" apply stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/status)" = "no-changes" ]
+}
+
+@test "under the hold, a stack with no saved plan that now has changes is refused" {
+  TG_HOLD_DESTROYS=true run bash "${SCRIPTS}/terragrunt-run.sh" apply stack out
+  [ "$status" -ne 0 ]
+  [ "$(cat out/status)" = "failed" ]
+  refute grep -q 'terragrunt apply' "$STUB_LOG"
+}
+
+@test "under the hold, a plan records how much it destroys, replaces or forgets" {
+  SHOW_JSON='{"resource_changes":[{"change":{"actions":["delete"]}},{"change":{"actions":["delete","create"]}},{"change":{"actions":["forget","create"]}},{"change":{"actions":["create"]}},{"change":{"actions":["no-op"]}}]}' \
+    TG_HOLD_DESTROYS=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/destroys)" = "3" ]
+}
+
+@test "under the hold, a plan that changes only outputs records none" {
+  SHOW_JSON='{"output_changes":{}}' TG_HOLD_DESTROYS=true \
+    run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/destroys)" = "0" ]
+}
+
+@test "under the hold, a plan that cannot be read back records unknown, however it fails" {
+  SHOW_EXIT=1 TG_HOLD_DESTROYS=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/destroys)" = "unknown" ]
+  SHOW_JSON='not json' TG_HOLD_DESTROYS=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$(cat out/destroys)" = "unknown" ]
+  SHOW_JSON='' TG_HOLD_DESTROYS=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$(cat out/destroys)" = "unknown" ]
+}
+
+@test "without the hold, nothing reads the plan back" {
+  run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$status" -eq 0 ]
+  refute grep -q 'terragrunt show' "$STUB_LOG"
+  [ ! -e out/destroys ]
+  [ ! -e out/summary ]
+}
+
+@test "without the hold, a stale saved plan whose re-plan destroys applies as it always has" {
+  printf 'saved-plan\n' >out/plan.tfplan
+  PLAN_SUMMARY='Plan: 0 to add, 0 to change, 1 to destroy.' APPLY_STALE=1 \
+    run bash "${SCRIPTS}/terragrunt-run.sh" apply stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/status)" = "applied" ]
+}
+
+@test "redaction takes a PEM block out whatever kind of key it holds" {
+  printf 'a\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYabc\n-----END PGP PRIVATE KEY BLOCK-----\nb\n-----BEGIN ED25519 PRIVATE KEY-----\nMC4def\n-----END ED25519 PRIVATE KEY-----\nc\n' >secrets.txt # gitleaks:allow, fabricated PEM fixture
+  run bash "${SCRIPTS}/terragrunt-run.sh" redact secrets.txt
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"lQOYabc"* ]]
+  [[ "$output" != *"MC4def"* ]]
+  [[ "$output" == *"a"*"b"*"c"* ]]
+}
+
+@test "redaction masks an unquoted value after a colon, and leaves an unquoted one after an equals" {
+  printf '+ private_key: abc123\n+ token_ttl = module.x.ttl\n' >secrets.txt
+  run bash "${SCRIPTS}/terragrunt-run.sh" redact secrets.txt
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"abc123"* ]]
+  [[ "$output" == *"token_ttl = module.x.ttl"* ]]
+}
+
+@test "redaction takes a PEM block out whole, and what surrounds it stays" {
+  printf 'before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----\nafter\n' >secrets.txt # gitleaks:allow — fabricated PEM fixture for redaction test, not a real key
+  run bash "${SCRIPTS}/terragrunt-run.sh" redact secrets.txt
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"MIIEabc"* ]]
+  [[ "$output" == *"before"* ]]
+  [[ "$output" == *"[REDACTED PRIVATE KEY]"* ]]
+  [[ "$output" == *"after"* ]]
+}
+
+@test "redaction takes a PEM block on one line, without swallowing what follows" {
+  printf 'pem = "-----BEGIN PRIVATE KEY-----\\nMIIEabc\\n-----END PRIVATE KEY-----\\n"\nafter\n' >secrets.txt # gitleaks:allow, fabricated PEM fixture
+  run bash "${SCRIPTS}/terragrunt-run.sh" redact secrets.txt
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"MIIEabc"* ]]
+  [[ "$output" == *"after"* ]]
+}
+
+@test "redaction covers an OCI key's OCID and leaves other OCIDs readable" {
+  printf 'ocid1.apikey.oc1..aaaasecret\nocid1.customersecretkey.oc1..bbbbsecret\nocid1.instance.oc1..cccc\n' >secrets.txt
+  run bash "${SCRIPTS}/terragrunt-run.sh" redact secrets.txt
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"aaaasecret"* ]]
+  [[ "$output" != *"bbbbsecret"* ]]
+  [[ "$output" == *"ocid1.instance.oc1..cccc"* ]]
+}
+
+@test "redaction covers a credential in JSON, written with a colon" {
+  printf '"password": "hunter2"\n"name": "fine"\n' >secrets.txt
+  run bash "${SCRIPTS}/terragrunt-run.sh" redact secrets.txt
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"hunter2"* ]]
+  [[ "$output" == *'"name": "fine"'* ]]
+}
+
+@test "with a pin to check, a plan records the summary tofu prints for it, counted from the plan rather than the log" {
+  SHOW_JSON='{"resource_changes":[
+    {"mode":"managed","change":{"actions":["create"],"importing":{"id":"a"}}},
+    {"mode":"managed","change":{"actions":["no-op"],"importing":{"id":"b"}}},
+    {"mode":"managed","change":{"actions":["update"]}},
+    {"mode":"managed","change":{"actions":["delete","create"]}},
+    {"mode":"managed","change":{"actions":["delete"]}},
+    {"mode":"data","change":{"actions":["delete"]}},
+    {"mode":"data","change":{"actions":["read"]}},
+    {"mode":"managed","change":{"actions":["forget"]}},
+    {"mode":"managed","change":{"actions":["forget","create"]}},
+    {"mode":"ephemeral","change":{"actions":["create"]}}]}' \
+    PLAN_SUMMARY='Plan: 0 to add, 0 to change, 0 to destroy.' TG_PLAN_SUMMARY=true \
+    run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/summary)" = "Plan: 2 to import, 3 to add, 1 to change, 2 to destroy, 2 to forget" ]
+  [ ! -e out/destroys ]
+}
+
+@test "with a pin to check, a plan of outputs only reads as zeros, and one that cannot be read back as unknown" {
+  SHOW_JSON='{"output_changes":{}}' TG_PLAN_SUMMARY=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$status" -eq 0 ]
+  [ "$(cat out/summary)" = "Plan: 0 to add, 0 to change, 0 to destroy" ]
+  SHOW_EXIT=1 TG_PLAN_SUMMARY=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$(cat out/summary)" = "unknown" ]
+  SHOW_JSON='not json' TG_PLAN_SUMMARY=true run bash "${SCRIPTS}/terragrunt-run.sh" plan stack out
+  [ "$(cat out/summary)" = "unknown" ]
 }
